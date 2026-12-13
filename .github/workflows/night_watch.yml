@@ -17,15 +17,15 @@ jobs:
         run: uv run --with playwright playwright install --with-deps chromium
 
       - name: Run cloud agent
-       id: agent
-       continue-on-error: true
-       env:
-         PYTHONUNBUFFERED: "1"
-         GA6_STORAGE_STATE: ${{ secrets.GA6_STORAGE_STATE }}
-         GA6_URL: ${{ secrets.GA6_URL }}
-         OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
-         GH_PAT: ${{ secrets.GH_PAT }}
-         PUBLIC_REPO: ${{ secrets.PUBLIC_REPO }}
+        id: agent
+        continue-on-error: true
+        env:
+          PYTHONUNBUFFERED: "1"
+          GA6_STORAGE_STATE: ${{ secrets.GA6_STORAGE_STATE }}
+          GA6_URL: ${{ secrets.GA6_URL }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          GH_PAT: ${{ secrets.GH_PAT }}
+          PUBLIC_REPO: ${{ secrets.PUBLIC_REPO }}
         run: |
           set +e
           uv run cloud_agent.py
