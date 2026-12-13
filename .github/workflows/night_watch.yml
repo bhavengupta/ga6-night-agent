@@ -1,0 +1,39 @@
+name: GA6 Night Watch
+
+on:
+  workflow_dispatch:
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Install Playwright Chromium
+        run: uv run --with playwright playwright install --with-deps chromium
+
+      - name: Run cloud agent
+        id: agent
+        continue-on-error: true
+        env:
+          GA6_STORAGE_STATE: ${{ secrets.GA6_STORAGE_STATE }}
+          GA6_URL: ${{ secrets.GA6_URL }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          GH_PAT: ${{ secrets.GH_PAT }}
+          PUBLIC_REPO: ${{ secrets.PUBLIC_REPO }}
+        run: |
+          set +e
+          uv run cloud_agent.py
+          CODE=$?
+          echo "exit_code=$CODE" >> "$GITHUB_OUTPUT"
+          exit $CODE
+
+      - name: Chain next 5-hour run if window hasn't opened yet
+        if: steps.agent.outputs.exit_code == '42'
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT }}
+        run: gh workflow run night_watch.yml
