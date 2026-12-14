@@ -32,6 +32,12 @@ FORBIDDEN_PATTERNS = [
 ]
 
 
+def mask_in_logs(value: str | None):
+    """Register a dynamic string with GitHub Actions so it is redacted as *** in public logs."""
+    if value:
+        print(f"::add-mask::{value}", flush=True)
+
+
 def restore_session() -> str:
     raw = base64.b64decode(os.environ["GA6_STORAGE_STATE"])
     path = Path("/tmp/storage_state.json")
@@ -199,6 +205,13 @@ def main():
 
             print(f"[{time.strftime('%H:%M:%S')}] WINDOW OPEN!")
             href = page.get_by_role("link", name=re.compile("Open your chart", re.I)).first.get_attribute("href")
+            origin = "/".join(page.url.split("/")[:3])
+            chart_url = href if (href and href.startswith("http")) else (origin + (href or ""))
+
+            # Mask both relative and full dynamic chart URLs before any network/navigation call
+            mask_in_logs(href)
+            mask_in_logs(chart_url)
+
             chart_page = context.new_page()
             network_payloads = []
 
@@ -215,18 +228,26 @@ def main():
                     pass
 
             chart_page.on("response", on_response)
-            origin = "/".join(page.url.split("/")[:3])
-            chart_page.goto(href if href.startswith("http") else origin + href, wait_until="networkidle")
-            chart_page.wait_for_timeout(2000)
 
-            bundle = {
-                "network": network_payloads,
-                "js_dump": probe_chart_js(chart_page),
-                "tooltips": hover_sweep_chart(chart_page),
-            }
-            report = llm_extract(bundle)
-            ok, msg = validate_payload(report)
-            chart_page.close()
+            try:
+                chart_page.goto(chart_url, wait_until="networkidle")
+                chart_page.wait_for_timeout(2000)
+
+                bundle = {
+                    "network": network_payloads,
+                    "js_dump": probe_chart_js(chart_page),
+                    "tooltips": hover_sweep_chart(chart_page),
+                }
+                report = llm_extract(bundle)
+                ok, msg = validate_payload(report)
+            except Exception as exc:
+                print(f"Chart extraction error ({type(exc).__name__}). Retrying in 10s...")
+                chart_page.close()
+                time.sleep(10)
+                continue
+            finally:
+                if not chart_page.is_closed():
+                    chart_page.close()
 
             if not ok:
                 print(f"Validation failed: {msg}. Retrying...")
