@@ -188,12 +188,19 @@ def main():
                 print("ERROR: Session expired and redirected to Google Sign-In.")
                 sys.exit(1)
 
-            refresh_btn = page.get_by_role("button", name=re.compile("Refresh status", re.I))
-            if refresh_btn.count() > 0:
-                refresh_btn.first.click()
-                page.wait_for_timeout(2000)
+            try:
+                refresh_btn = page.get_by_role("button", name=re.compile("Refresh status", re.I))
+                if refresh_btn.count() > 0:
+                    refresh_btn.first.click()
+                    page.wait_for_timeout(2000)
 
-            body = page.inner_text("body")
+                body = page.inner_text("body")
+            except Exception as exc:
+                print(f"[{time.strftime('%H:%M:%S')}] Page read error ({type(exc).__name__}). Reloading GA6...")
+                page.goto(GA6_URL, wait_until="networkidle")
+                time.sleep(POLL_SECONDS)
+                continue
+
             if "Best score: 1" in body:
                 print("Already scored 1/1. Stopping.")
                 sys.exit(0)
@@ -203,10 +210,27 @@ def main():
                 time.sleep(POLL_SECONDS)
                 continue
 
+            # Verify the chart link actually exists (guards against loading states or transient glitches)
+            chart_link = page.locator(
+                'a[href*="q-night-chart-server"], a[href*="questionData"]'
+            ).or_(page.get_by_role("link", name=re.compile("Open your chart", re.I)))
+
+            try:
+                href = chart_link.first.get_attribute("href", timeout=5000)
+            except Exception:
+                print(f"[{time.strftime('%H:%M:%S')}] Page glitch or loading state (no chart link found). Reloading GA6...")
+                page.goto(GA6_URL, wait_until="networkidle")
+                time.sleep(POLL_SECONDS)
+                continue
+
+            if not href:
+                print(f"[{time.strftime('%H:%M:%S')}] Chart link has no href yet. Sleeping {POLL_SECONDS}s...")
+                time.sleep(POLL_SECONDS)
+                continue
+
             print(f"[{time.strftime('%H:%M:%S')}] WINDOW OPEN!")
-            href = page.get_by_role("link", name=re.compile("Open your chart", re.I)).first.get_attribute("href")
             origin = "/".join(page.url.split("/")[:3])
-            chart_url = href if (href and href.startswith("http")) else (origin + (href or ""))
+            chart_url = href if href.startswith("http") else (origin + href)
 
             # Mask both relative and full dynamic chart URLs before any network/navigation call
             mask_in_logs(href)
@@ -242,7 +266,6 @@ def main():
                 ok, msg = validate_payload(report)
             except Exception as exc:
                 print(f"Chart extraction error ({type(exc).__name__}). Retrying in 10s...")
-                chart_page.close()
                 time.sleep(10)
                 continue
             finally:
