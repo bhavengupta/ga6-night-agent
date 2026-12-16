@@ -38,3 +38,9 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GH_PAT }}
         run: gh workflow run night_watch.yml
+
+      - name: Fail workflow on unexpected crash
+        if: steps.agent.outputs.exit_code != '0' && steps.agent.outputs.exit_code != '42'
+        run: |
+          echo "Agent crashed with exit code ${{ steps.agent.outputs.exit_code }}"
+          exit 1
