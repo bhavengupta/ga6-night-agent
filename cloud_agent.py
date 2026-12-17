@@ -17,9 +17,9 @@ from playwright.sync_api import sync_playwright
 GA6_URL = os.environ["GA6_URL"]
 PUBLIC_REPO = os.environ["PUBLIC_REPO"]
 GH_PAT = os.environ["GH_PAT"]
-LLM_BASE_URL = os.getenv("OPENAI_BASE_URL", "https://aipipe.org/openai/v1")
-LLM_API_KEY = os.environ["OPENAI_API_KEY"]
-LLM_MODEL = "gpt-4o-mini"
+LLM_BASE_URL = os.getenv("OPENAI_BASE_URL", "https://aipipe.org/openai/v1").rstrip("/")
+LLM_API_KEY = os.getenv("OPENAI_API_KEY", "").strip()
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 
 POLL_SECONDS = 25
 MAX_RUNTIME_SECONDS = 5 * 3600  # 5 hours (safely under 6h GitHub Actions limit)
@@ -29,6 +29,7 @@ FORBIDDEN_PATTERNS = [
     r"ghp_[A-Za-z0-9_]+",
     r"github_pat_[A-Za-z0-9_]+",
     r"sk-[A-Za-z0-9_\-]+",
+    r"AIza[0-9A-Za-z_\-]{20,}",
 ]
 
 
@@ -46,11 +47,14 @@ def restore_session() -> str:
 
 
 def validate_payload(data: dict) -> tuple[bool, str]:
-    if not isinstance(data, dict) or not isinstance(data.get("assignment"), str):
-        return False, "Invalid assignment"
+    if not isinstance(data, dict):
+        return False, "Payload is not a JSON object"
+    assignment = data.get("assignment")
+    if not isinstance(assignment, str) or len(assignment.strip()) < 3 or assignment.strip() == "EXACT-ID":
+        return False, f"Invalid assignment: {assignment}"
     values = data.get("values")
     if not isinstance(values, dict) or len(values) < 2:
-        return False, "Missing values"
+        return False, "Missing or insufficient values"
     for k, v in values.items():
         if not re.fullmatch(r"D\d+", str(k)):
             return False, f"Bad date key: {k}"
@@ -59,11 +63,156 @@ def validate_payload(data: dict) -> tuple[bool, str]:
     return True, "OK"
 
 
+def check_date_continuity(values: dict) -> tuple[bool, str]:
+    nums = sorted(int(str(k)[1:]) for k in values.keys())
+    missing = [n for n in range(nums[0], nums[-1] + 1) if n not in nums]
+    if missing:
+        return False, f"Missing date sequence numbers: {missing}"
+    return True, "OK"
+
+
+def normalize_report(data: dict) -> dict:
+    sorted_vals = dict(sorted(data["values"].items(), key=lambda kv: int(str(kv[0])[1:])))
+    return {
+        "assignment": str(data["assignment"]).strip(),
+        "values": sorted_vals,
+    }
+
+
+def _parse_int_amount(val) -> int | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, (int, float)):
+        return int(round(val))
+    m = re.search(r"-?\d[\d,]*(?:\.\d+)?", str(val))
+    if not m:
+        return None
+    return int(round(float(m.group(0).replace(",", ""))))
+
+
+def _walk_json(obj, values: dict, assignment_box: list):
+    if isinstance(obj, dict):
+        # Handle parallel arrays like {"labels": ["D01", ...], "values": [123, ...]}
+        labels = obj.get("labels") or obj.get("dates") or obj.get("x")
+        nums = obj.get("values") or obj.get("data") or obj.get("y")
+        if isinstance(labels, list) and isinstance(nums, list) and len(labels) == len(nums):
+            for lbl, raw in zip(labels, nums):
+                if re.fullmatch(r"D\d+", str(lbl).strip()):
+                    parsed = _parse_int_amount(raw)
+                    if parsed is not None:
+                        values[str(lbl).strip()] = parsed
+
+        for k, v in obj.items():
+            kl = str(k).lower()
+            if kl in ("assignment", "assignment_id", "assignmentid", "id") and isinstance(v, str) and len(v.strip()) >= 4:
+                if kl != "id" or "-" in v or "_" in v:
+                    assignment_box.append(v.strip())
+            if re.fullmatch(r"D\d+", str(k)):
+                num = _parse_int_amount(v)
+                if num is not None:
+                    values[str(k)] = num
+            else:
+                _walk_json(v, values, assignment_box)
+    elif isinstance(obj, list):
+        for item in obj:
+            if isinstance(item, dict):
+                date_key = None
+                amount = None
+                for k, v in item.items():
+                    if isinstance(v, str) and re.fullmatch(r"D\d+", v.strip()):
+                        date_key = v.strip()
+                    elif str(k).lower() in ("value", "amount", "y", "revenue", "sales", "dollars", "total", "price"):
+                        amount = _parse_int_amount(v)
+                if date_key and amount is not None:
+                    values[date_key] = amount
+            _walk_json(item, values, assignment_box)
+
+
+def deterministic_extract(bundle: dict) -> dict | None:
+    values: dict[str, int] = {}
+    assignment_box: list[str] = []
+
+    # 1. Intercepted network JSON payloads
+    for item in bundle.get("network", []):
+        try:
+            _walk_json(json.loads(item.get("body", "")), values, assignment_box)
+        except Exception:
+            pass
+
+    js = bundle.get("js_dump", {})
+
+    # 2. Inline JSON script tags
+    for raw_json in js.get("jsonScripts", []):
+        try:
+            _walk_json(json.loads(raw_json), values, assignment_box)
+        except Exception:
+            pass
+
+    # 3. Chart.js
+    for ch in js.get("chartjs", []):
+        labels = ch.get("labels") or []
+        for ds in ch.get("datasets") or []:
+            for lbl, raw in zip(labels, ds.get("data") or []):
+                if re.fullmatch(r"D\d+", str(lbl).strip()):
+                    num = _parse_int_amount(raw.get("y") if isinstance(raw, dict) else raw)
+                    if num is not None:
+                        values[str(lbl).strip()] = num
+
+    # 4. Plotly
+    for traces in js.get("plotly", []):
+        for tr in traces if isinstance(traces, list) else []:
+            for lbl, raw in zip(tr.get("x") or [], tr.get("y") or []):
+                if re.fullmatch(r"D\d+", str(lbl).strip()):
+                    num = _parse_int_amount(raw)
+                    if num is not None:
+                        values[str(lbl).strip()] = num
+
+    # 5. Highcharts
+    for series_list in js.get("highcharts", []):
+        for s in series_list if isinstance(series_list, list) else []:
+            for pt in s.get("data") or []:
+                lbl = str(pt.get("name") or pt.get("category") or pt.get("x") or "").strip()
+                if re.fullmatch(r"D\d+", lbl):
+                    num = _parse_int_amount(pt.get("y"))
+                    if num is not None:
+                        values[lbl] = num
+
+    # 6. Tooltips & SVG labels fallback
+    text_sources = list(bundle.get("tooltips", []))
+    text_sources.extend(
+        f"{x.get('aria') or ''} {x.get('text') or ''}" for x in js.get("svgLabels", [])
+    )
+    for txt in text_sources:
+        for d_key, raw_num in re.findall(r"\b(D\d+)\b[^0-9\-]{1,25}\$?(-?\d[\d,]*(?:\.\d+)?)", txt):
+            num = _parse_int_amount(raw_num)
+            if num is not None:
+                values.setdefault(d_key, num)
+
+    # 7. Assignment ID from visible page text
+    if not assignment_box:
+        body_text = js.get("bodyText", "")
+        m = re.search(r"Assignment(?:\s*ID)?\s*[:#\-]\s*([A-Za-z0-9][A-Za-z0-9_\-]{3,})", body_text, re.I)
+        if m:
+            assignment_box.append(m.group(1).strip())
+
+    if assignment_box and len(values) >= 2:
+        candidate = normalize_report({"assignment": assignment_box[0], "values": values})
+        ok, _ = validate_payload(candidate)
+        continuous, _ = check_date_continuity(candidate["values"])
+        if ok and continuous:
+            return candidate
+    return None
+
+
 def probe_chart_js(page) -> dict:
     return page.evaluate("""() => {
         const dump = {
-            bodyText: document.body ? document.body.innerText.slice(0, 8000) : "",
-            scripts: Array.from(document.scripts).map(s => s.textContent).filter(Boolean).slice(0, 15),
+            bodyText: document.body ? document.body.innerText.slice(0, 6000) : "",
+            jsonScripts: Array.from(document.querySelectorAll('script[type="application/json"]'))
+                .map(s => s.textContent).filter(Boolean).slice(0, 10),
+            scripts: Array.from(document.scripts)
+                .filter(s => s.type !== "application/json")
+                .map(s => s.textContent).filter(Boolean).slice(0, 10),
             chartjs: [], plotly: [], highcharts: [], svgLabels: []
         };
         if (window.Chart && typeof window.Chart.getChart === "function") {
@@ -119,21 +268,196 @@ def hover_sweep_chart(page) -> list[str]:
     return sorted(observations)
 
 
-def llm_extract(bundle: dict) -> dict:
-    client = OpenAI(base_url=LLM_BASE_URL, api_key=LLM_API_KEY)
+def _strip_and_parse_json(raw_text: str) -> dict:
+    cleaned = raw_text.strip()
+    cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.I)
+    cleaned = re.sub(r"\s*```$", "", cleaned)
+    try:
+        return json.loads(cleaned)
+    except json.JSONDecodeError:
+        m = re.search(r"\{.*\}", cleaned, flags=re.S)
+        if not m:
+            raise
+        return json.loads(m.group(0))
+
+
+def _build_compact_bundle(bundle: dict) -> dict:
+    js = bundle.get("js_dump", {})
+    has_structured = bool(
+        bundle.get("network")
+        or js.get("jsonScripts")
+        or js.get("chartjs")
+        or js.get("plotly")
+        or js.get("highcharts")
+        or bundle.get("tooltips")
+    )
+    compact = {
+        "network": bundle.get("network", [])[:6],
+        "bodyText": js.get("bodyText", "")[:3000],
+        "jsonScripts": js.get("jsonScripts", [])[:5],
+        "chartjs": js.get("chartjs", []),
+        "plotly": js.get("plotly", []),
+        "highcharts": js.get("highcharts", []),
+        "svgLabels": js.get("svgLabels", [])[:120],
+        "tooltips": bundle.get("tooltips", [])[:120],
+    }
+    if not has_structured:
+        compact["scripts"] = [s[:2000] for s in js.get("scripts", [])[:4]]
+    return compact
+
+
+def _get_llm_providers() -> list[dict]:
+    providers = []
+
+    # 1. Google AI Studio (separate quota pool from AI Pipe)
+    if GEMINI_API_KEY:
+        gemini_url = "https://generativelanguage.googleapis.com/v1beta/openai/"
+        providers.append({
+            "label": "gemini-4-hydrogen",
+            "model": "gemini-4-hydrogen",
+            "base_url": gemini_url,
+            "api_key": GEMINI_API_KEY,
+            "extra": {"reasoning_effort": "low"},
+            "vision": True,
+        })
+        providers.append({
+            "label": "gemini-3.8-flash",
+            "model": "gemini-3.8-flash",
+            "base_url": gemini_url,
+            "api_key": GEMINI_API_KEY,
+            "extra": {},
+            "vision": True,
+        })
+
+    # 2. Primary OpenAI / AI Pipe OpenAI endpoint
+    if LLM_API_KEY:
+        providers.append({
+            "label": "openai/gpt-6-luna",
+            "model": "gpt-6-luna",
+            "base_url": LLM_BASE_URL,
+            "api_key": LLM_API_KEY,
+            "extra": {"reasoning_effort": "low"},
+            "vision": True,
+        })
+        providers.append({
+            "label": "openai/gpt-6.1-terra",
+            "model": "gpt-6.1-terra",
+            "base_url": LLM_BASE_URL,
+            "api_key": LLM_API_KEY,
+            "extra": {"reasoning_effort": "low"},
+            "vision": True,
+        })
+        providers.append({
+            "label": "openai/gpt-4o-mini",
+            "model": "gpt-4o-mini",
+            "base_url": LLM_BASE_URL,
+            "api_key": LLM_API_KEY,
+            "extra": {},
+            "vision": True,
+        })
+
+        # 3. Bonus AI Pipe OpenRouter route using the exact same AI Pipe token
+        if "aipipe.org" in LLM_BASE_URL:
+            openrouter_url = "https://aipipe.org/openrouter/v1"
+            providers.append({
+                "label": "aipipe-openrouter/gemini-4-hydrogen",
+                "model": "google/gemini-4-hydrogen",
+                "base_url": openrouter_url,
+                "api_key": LLM_API_KEY,
+                "extra": {},
+                "vision": True,
+            })
+            providers.append({
+                "label": "aipipe-openrouter/gpt-6-luna",
+                "model": "openai/gpt-6-luna",
+                "base_url": openrouter_url,
+                "api_key": LLM_API_KEY,
+                "extra": {},
+                "vision": True,
+            })
+
+    return providers
+
+
+def llm_extract_with_fallbacks(bundle: dict, screenshot_b64: str | None) -> dict:
+    providers = _get_llm_providers()
+    if not providers:
+        raise RuntimeError("No LLM API keys configured (set GEMINI_API_KEY and/or OPENAI_API_KEY).")
+
+    compact_json = json.dumps(_build_compact_bundle(bundle))[:16000]
     prompt = (
-        "Extract exact chart data as JSON: "
-        '{"assignment":"EXACT-ID","values":{"D01":12345}}\n'
-        "Whole-dollar integers only. No missing dates. No emails or tokens.\n\n"
-        f"{json.dumps(bundle)[:45000]}"
+        "Extract the exact chart data from the structured dump AND the attached chart image.\n"
+        'Return ONLY valid JSON with this exact schema: {"assignment":"EXACT-ID","values":{"D01":12345,"D02":67890}}\n'
+        "Rules:\n"
+        "1. Every date value must be an exact whole-dollar integer (no decimals, no commas, no $).\n"
+        "2. Include EVERY single date code shown on the chart (do not skip any date).\n"
+        "3. Copy the exact assignment ID shown on the page.\n"
+        "4. Never include emails, URLs, or tokens.\n\n"
+        f"Structured page data:\n{compact_json}"
     )
-    resp = client.chat.completions.create(
-        model=LLM_MODEL,
-        temperature=0,
-        response_format={"type": "json_object"},
-        messages=[{"role": "user", "content": prompt}],
-    )
-    return json.loads(resp.choices[0].message.content)
+
+    last_err = None
+    best_non_contiguous = None
+
+    for prov in providers:
+        client = OpenAI(base_url=prov["base_url"], api_key=prov["api_key"], timeout=35.0)
+        attempts = [
+            (prov["vision"] and bool(screenshot_b64), prov["extra"]),
+            (False, {}),  # Graceful degrade if endpoint rejects image_url or reasoning_effort
+        ]
+        # Avoid duplicate identical attempt
+        if not attempts[0][0] and not attempts[0][1]:
+            attempts = [attempts[1]]
+
+        for use_vision, extra_kwargs in attempts:
+            if use_vision:
+                content = [
+                    {"type": "text", "text": prompt},
+                    {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{screenshot_b64}"}},
+                ]
+            else:
+                content = prompt
+
+            try:
+                kwargs = {
+                    "model": prov["model"],
+                    "temperature": 0,
+                    "response_format": {"type": "json_object"},
+                    "messages": [{"role": "user", "content": content}],
+                    **extra_kwargs,
+                }
+                resp = client.chat.completions.create(**kwargs)
+                raw = resp.choices[0].message.content or ""
+                parsed = _strip_and_parse_json(raw)
+                ok, msg = validate_payload(parsed)
+                if not ok:
+                    print(f"Provider {prov['label']} failed validation ({msg}), trying next...")
+                    last_err = ValueError(msg)
+                    break
+
+                report = normalize_report(parsed)
+                continuous, gap_msg = check_date_continuity(report["values"])
+                if continuous:
+                    print(f"Extracted via {prov['label']} ({len(report['values'])} contiguous dates).")
+                    return report
+
+                print(f"Provider {prov['label']} returned gap ({gap_msg}); saving backup and trying next model...")
+                best_non_contiguous = best_non_contiguous or report
+                break
+            except Exception as exc:
+                err_name = type(exc).__name__
+                err_code = getattr(exc, "status_code", "")
+                print(f"Provider {prov['label']} error ({err_name} {err_code}).")
+                last_err = exc
+                # On rate limit/auth/not-found, skip degraded retry and move immediately to next provider
+                if err_code in (401, 403, 404, 429) or err_name in ("RateLimitError", "AuthenticationError", "NotFoundError"):
+                    break
+
+    if best_non_contiguous is not None:
+        print("Using best schema-valid fallback report (chart may intentionally omit some date codes).")
+        return best_non_contiguous
+
+    raise last_err or RuntimeError("All LLM providers failed.")
 
 
 def push_to_public_repo(report: dict) -> str:
@@ -148,10 +472,10 @@ def push_to_public_repo(report: dict) -> str:
         "report.json": json.dumps(report, indent=2) + "\n",
         "README.md": f"# GA6 Night Chart Report\n\n- Assignment: `{report['assignment']}`\n- Dates: `{len(report['values'])}`\n",
         "extract.txt": (
-            "Headless Playwright + LLM cloud agent (GitHub Actions):\n"
+            "Headless Playwright + deterministic/multimodal LLM cloud agent (GitHub Actions):\n"
             "1. Polled GA6 every 25s using authenticated browser storage state.\n"
-            "2. Intercepted network JSON/text, probed Chart.js/Plotly/Highcharts/SVG DOM, and swept hover tooltips.\n"
-            "3. Extracted and schema-validated whole-dollar integers per date code, then pushed an atomic commit.\n"
+            "2. Captured network JSON, Chart.js/Plotly/Highcharts/SVG DOM, hover tooltips, and in-memory chart screenshot.\n"
+            "3. Extracted and schema-validated whole-dollar integers per date code with multi-provider fallback, then pushed an atomic commit.\n"
         ),
     }
 
@@ -164,7 +488,7 @@ def push_to_public_repo(report: dict) -> str:
     def git(*args):
         return subprocess.check_output(["git", *args], cwd=repo_dir, text=True).strip()
 
-    git("config", "user.name", "ga6-night-agent")
+    git("config", "user.name", "ga6-chart-watcher")
     git("config", "user.email", "actions@users.noreply.github.com")
     git("add", "report.json", "README.md", "extract.txt")
     git("commit", "-m", f"Publish report for {report['assignment']}")
@@ -176,6 +500,8 @@ def push_to_public_repo(report: dict) -> str:
 def main():
     start = time.time()
     state_path = restore_session()
+    skip_deterministic = False
+    submitted_payloads: set[str] = set()
 
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
@@ -206,11 +532,11 @@ def main():
                 sys.exit(0)
 
             if "No chart currently available" in body:
+                skip_deterministic = False
                 print(f"[{time.strftime('%H:%M:%S')}] Closed. Sleeping {POLL_SECONDS}s...")
                 time.sleep(POLL_SECONDS)
                 continue
 
-            # Verify the chart link actually exists (guards against loading states or transient glitches)
             chart_link = page.locator(
                 'a[href*="q-night-chart-server"], a[href*="questionData"]'
             ).or_(page.get_by_role("link", name=re.compile("Open your chart", re.I)))
@@ -231,13 +557,13 @@ def main():
             print(f"[{time.strftime('%H:%M:%S')}] WINDOW OPEN!")
             origin = "/".join(page.url.split("/")[:3])
             chart_url = href if href.startswith("http") else (origin + href)
-
-            # Mask both relative and full dynamic chart URLs before any network/navigation call
             mask_in_logs(href)
             mask_in_logs(chart_url)
 
+            # Capture everything once (network, DOM, tooltips, and PNG screenshot) before running extractors
             chart_page = context.new_page()
             network_payloads = []
+            screenshot_b64 = None
 
             def on_response(resp):
                 try:
@@ -256,28 +582,50 @@ def main():
             try:
                 chart_page.goto(chart_url, wait_until="networkidle")
                 chart_page.wait_for_timeout(2000)
-
+                png_bytes = chart_page.screenshot(full_page=True)
+                screenshot_b64 = base64.b64encode(png_bytes).decode("ascii")
                 bundle = {
                     "network": network_payloads,
                     "js_dump": probe_chart_js(chart_page),
                     "tooltips": hover_sweep_chart(chart_page),
                 }
-                report = llm_extract(bundle)
-                ok, msg = validate_payload(report)
             except Exception as exc:
-                print(f"Chart extraction error ({type(exc).__name__}). Retrying in 10s...")
+                print(f"Chart page scrape error ({type(exc).__name__}). Retrying in 10s...")
                 time.sleep(10)
                 continue
             finally:
                 if not chart_page.is_closed():
                     chart_page.close()
 
+            # Extract from already-captured bundle without re-scraping
+            try:
+                report = None if skip_deterministic else deterministic_extract(bundle)
+                used_deterministic = report is not None
+                if used_deterministic:
+                    print(f"Extracted deterministically ({len(report['values'])} dates, 0 LLM calls).")
+                else:
+                    report = llm_extract_with_fallbacks(bundle, screenshot_b64)
+                ok, msg = validate_payload(report)
+            except Exception as exc:
+                err_code = getattr(exc, "status_code", "")
+                print(f"All extractors failed ({type(exc).__name__} {err_code}). Retrying in 15s...")
+                time.sleep(15)
+                continue
+
             if not ok:
-                print(f"Validation failed: {msg}. Retrying...")
+                print(f"Validation failed: {msg}. Retrying in 10s...")
+                time.sleep(10)
+                continue
+
+            payload_sig = json.dumps(report, sort_keys=True)
+            if payload_sig in submitted_payloads:
+                print("Identical payload already rejected in this window; switching to LLM vision on next pass.")
+                skip_deterministic = True
                 time.sleep(10)
                 continue
 
             permalink = push_to_public_repo(report)
+            submitted_payloads.add(payload_sig)
             print(f"Published: {permalink}")
 
             page.locator("input[type='url'], input[type='text']").last.fill(permalink)
@@ -288,7 +636,11 @@ def main():
                 print("SUCCESS: 1/1 achieved!")
                 sys.exit(0)
 
-            time.sleep(POLL_SECONDS)
+            if used_deterministic:
+                print("Deterministic submission did not score 1/1; switching to multimodal LLM fallback.")
+                skip_deterministic = True
+
+            time.sleep(10)
 
         print("5-hour slice complete without solving. Signaling re-dispatch.")
         sys.exit(42)
