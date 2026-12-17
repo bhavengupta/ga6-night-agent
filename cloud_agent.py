@@ -46,6 +46,18 @@ def restore_session() -> str:
     return str(path)
 
 
+def _coerce_exact_int(val):
+    if isinstance(val, bool) or val is None:
+        return val
+    if isinstance(val, int):
+        return val
+    if isinstance(val, float) and val.is_integer():
+        return int(val)
+    if isinstance(val, str) and re.fullmatch(r"\$?\s*-?\d[\d,]*", val.strip()):
+        return int(val.replace("$", "").replace(",", "").strip())
+    return val
+
+
 def validate_payload(data: dict) -> tuple[bool, str]:
     if not isinstance(data, dict):
         return False, "Payload is not a JSON object"
@@ -58,7 +70,8 @@ def validate_payload(data: dict) -> tuple[bool, str]:
     for k, v in values.items():
         if not re.fullmatch(r"D\d+", str(k)):
             return False, f"Bad date key: {k}"
-        if not isinstance(v, int) or isinstance(v, bool):
+        coerced = _coerce_exact_int(v)
+        if not isinstance(coerced, int) or isinstance(coerced, bool):
             return False, f"Non-integer value for {k}: {v}"
     return True, "OK"
 
@@ -72,7 +85,11 @@ def check_date_continuity(values: dict) -> tuple[bool, str]:
 
 
 def normalize_report(data: dict) -> dict:
-    sorted_vals = dict(sorted(data["values"].items(), key=lambda kv: int(str(kv[0])[1:])))
+    cleaned_vals = {
+        str(k).strip(): _coerce_exact_int(v)
+        for k, v in data["values"].items()
+    }
+    sorted_vals = dict(sorted(cleaned_vals.items(), key=lambda kv: int(kv[0][1:])))
     return {
         "assignment": str(data["assignment"]).strip(),
         "values": sorted_vals,
@@ -92,7 +109,6 @@ def _parse_int_amount(val) -> int | None:
 
 def _walk_json(obj, values: dict, assignment_box: list):
     if isinstance(obj, dict):
-        # Handle parallel arrays like {"labels": ["D01", ...], "values": [123, ...]}
         labels = obj.get("labels") or obj.get("dates") or obj.get("x")
         nums = obj.get("values") or obj.get("data") or obj.get("y")
         if isinstance(labels, list) and isinstance(nums, list) and len(labels) == len(nums):
@@ -309,7 +325,7 @@ def _build_compact_bundle(bundle: dict) -> dict:
 def _get_llm_providers() -> list[dict]:
     providers = []
 
-    # 1. Google AI Studio (separate quota pool from AI Pipe)
+    # 1. Google AI Studio (separate quota from AI Pipe — both verified PASS)
     if GEMINI_API_KEY:
         gemini_url = "https://generativelanguage.googleapis.com/v1beta/openai/"
         providers.append({
@@ -325,11 +341,11 @@ def _get_llm_providers() -> list[dict]:
             "model": "gemini-3.8-flash",
             "base_url": gemini_url,
             "api_key": GEMINI_API_KEY,
-            "extra": {},
+            "extra": {"temperature": 0},
             "vision": True,
         })
 
-    # 2. Primary OpenAI / AI Pipe OpenAI endpoint
+    # 2. AI Pipe / OpenAI backup (both verified PASS)
     if LLM_API_KEY:
         providers.append({
             "label": "openai/gpt-6-luna",
@@ -340,41 +356,13 @@ def _get_llm_providers() -> list[dict]:
             "vision": True,
         })
         providers.append({
-            "label": "openai/gpt-6.1-terra",
-            "model": "gpt-6.1-terra",
-            "base_url": LLM_BASE_URL,
-            "api_key": LLM_API_KEY,
-            "extra": {"reasoning_effort": "low"},
-            "vision": True,
-        })
-        providers.append({
             "label": "openai/gpt-4o-mini",
             "model": "gpt-4o-mini",
             "base_url": LLM_BASE_URL,
             "api_key": LLM_API_KEY,
-            "extra": {},
+            "extra": {"temperature": 0},
             "vision": True,
         })
-
-        # 3. Bonus AI Pipe OpenRouter route using the exact same AI Pipe token
-        if "aipipe.org" in LLM_BASE_URL:
-            openrouter_url = "https://aipipe.org/openrouter/v1"
-            providers.append({
-                "label": "aipipe-openrouter/gemini-4-hydrogen",
-                "model": "google/gemini-4-hydrogen",
-                "base_url": openrouter_url,
-                "api_key": LLM_API_KEY,
-                "extra": {},
-                "vision": True,
-            })
-            providers.append({
-                "label": "aipipe-openrouter/gpt-6-luna",
-                "model": "openai/gpt-6-luna",
-                "base_url": openrouter_url,
-                "api_key": LLM_API_KEY,
-                "extra": {},
-                "vision": True,
-            })
 
     return providers
 
@@ -403,9 +391,8 @@ def llm_extract_with_fallbacks(bundle: dict, screenshot_b64: str | None) -> dict
         client = OpenAI(base_url=prov["base_url"], api_key=prov["api_key"], timeout=35.0)
         attempts = [
             (prov["vision"] and bool(screenshot_b64), prov["extra"]),
-            (False, {}),  # Graceful degrade if endpoint rejects image_url or reasoning_effort
+            (False, {}),  # Graceful degrade if endpoint rejects image_url or extra params
         ]
-        # Avoid duplicate identical attempt
         if not attempts[0][0] and not attempts[0][1]:
             attempts = [attempts[1]]
 
@@ -421,7 +408,6 @@ def llm_extract_with_fallbacks(bundle: dict, screenshot_b64: str | None) -> dict
             try:
                 kwargs = {
                     "model": prov["model"],
-                    "temperature": 0,
                     "response_format": {"type": "json_object"},
                     "messages": [{"role": "user", "content": content}],
                     **extra_kwargs,
@@ -449,8 +435,7 @@ def llm_extract_with_fallbacks(bundle: dict, screenshot_b64: str | None) -> dict
                 err_code = getattr(exc, "status_code", "")
                 print(f"Provider {prov['label']} error ({err_name} {err_code}).")
                 last_err = exc
-                # On rate limit/auth/not-found, skip degraded retry and move immediately to next provider
-                if err_code in (401, 403, 404, 429) or err_name in ("RateLimitError", "AuthenticationError", "NotFoundError"):
+                if err_code in (401, 402, 403, 404, 429) or err_name in ("RateLimitError", "AuthenticationError", "NotFoundError"):
                     break
 
     if best_non_contiguous is not None:
@@ -560,7 +545,6 @@ def main():
             mask_in_logs(href)
             mask_in_logs(chart_url)
 
-            # Capture everything once (network, DOM, tooltips, and PNG screenshot) before running extractors
             chart_page = context.new_page()
             network_payloads = []
             screenshot_b64 = None
@@ -597,7 +581,6 @@ def main():
                 if not chart_page.is_closed():
                     chart_page.close()
 
-            # Extract from already-captured bundle without re-scraping
             try:
                 report = None if skip_deterministic else deterministic_extract(bundle)
                 used_deterministic = report is not None
