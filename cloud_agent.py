@@ -62,7 +62,11 @@ def validate_payload(data: dict) -> tuple[bool, str]:
     if not isinstance(data, dict):
         return False, "Payload is not a JSON object"
     assignment = data.get("assignment")
-    if not isinstance(assignment, str) or len(assignment.strip()) < 3 or assignment.strip() == "EXACT-ID":
+    if (
+        not isinstance(assignment, str)
+        or len(assignment.strip()) < 3
+        or assignment.strip() in ("EXACT-ID", "<exact ID string>")
+    ):
         return False, f"Invalid assignment: {assignment}"
     values = data.get("values")
     if not isinstance(values, dict) or len(values) < 2:
@@ -82,6 +86,15 @@ def check_date_continuity(values: dict) -> tuple[bool, str]:
     if missing:
         return False, f"Missing date sequence numbers: {missing}"
     return True, "OK"
+
+
+def _suspicious_values_reason(values: dict[str, int]) -> str | None:
+    if len(values) < 4:
+        return None
+    round_1000 = sum(1 for v in values.values() if v % 1000 == 0)
+    if round_1000 / len(values) >= 0.8:
+        return f"{round_1000}/{len(values)} values are exact multiples of 1000"
+    return None
 
 
 def normalize_report(data: dict) -> dict:
@@ -120,9 +133,11 @@ def _walk_json(obj, values: dict, assignment_box: list):
 
         for k, v in obj.items():
             kl = str(k).lower()
-            if kl in ("assignment", "assignment_id", "assignmentid", "id") and isinstance(v, str) and len(v.strip()) >= 4:
-                if kl != "id" or "-" in v or "_" in v or len(v.strip()) >= 16:
-                    assignment_box.append(v.strip())
+            if kl in ("assignment", "assignment_id", "assignmentid") and isinstance(v, str) and len(v.strip()) >= 4:
+                assignment_box.insert(0, v.strip())
+            elif kl == "id" and isinstance(v, str) and len(v.strip()) >= 16 and re.fullmatch(r"[A-Za-z0-9_\-]+", v.strip()):
+                assignment_box.append(v.strip())
+
             if re.fullmatch(r"D\d+", str(k)):
                 num = _parse_int_amount(v)
                 if num is not None:
@@ -358,17 +373,18 @@ def _build_compact_bundle(bundle: dict) -> dict:
         or js.get("highcharts")
         or bundle.get("tooltips")
     )
+    # Place high-signal chart structures and tooltips first so verbose network payloads never truncate them
     compact = {
-        "network": bundle.get("network", [])[:6],
-        "bodyText": js.get("bodyText", "")[:3000],
-        "jsonScripts": js.get("jsonScripts", [])[:5],
+        "bodyText": js.get("bodyText", "")[:2500],
+        "tooltips": bundle.get("tooltips", [])[:150],
         "d3Data": js.get("d3Data", [])[:120],
         "echarts": js.get("echarts", []),
         "chartjs": js.get("chartjs", []),
         "plotly": js.get("plotly", []),
         "highcharts": js.get("highcharts", []),
         "svgLabels": js.get("svgLabels", [])[:120],
-        "tooltips": bundle.get("tooltips", [])[:150],
+        "jsonScripts": js.get("jsonScripts", [])[:5],
+        "network": bundle.get("network", [])[:6],
     }
     if not has_structured:
         compact["scripts"] = [s[:2000] for s in js.get("scripts", [])[:4]]
@@ -428,17 +444,18 @@ def llm_extract_with_fallbacks(bundle: dict, screenshot_b64: str | None) -> dict
     compact_json = json.dumps(_build_compact_bundle(bundle))[:16000]
     prompt = (
         "Extract the exact chart data from the structured dump AND the attached chart image.\n"
-        'Return ONLY valid JSON with this exact schema: {"assignment":"EXACT-ID","values":{"D01":12345,"D02":67890}}\n'
+        'Return ONLY valid JSON matching this schema: {"assignment": "<exact ID string>", "values": {"D01": <integer>, "D02": <integer>}}\n'
         "Rules:\n"
         "1. Every date value must be an exact whole-dollar integer (no decimals, no commas, no $).\n"
-        "2. Include EVERY single date code shown on the chart (do not skip any date).\n"
-        "3. Copy the exact assignment ID shown on the page.\n"
-        "4. Never include emails, URLs, or tokens.\n\n"
+        "2. Do NOT copy placeholder text or invent/guess numbers—read exact values from the data, tooltips, or chart.\n"
+        "3. Include EVERY single date code shown on the chart (do not skip any date).\n"
+        "4. Copy the exact assignment ID shown on the page.\n"
+        "5. Never include emails, URLs, or tokens.\n\n"
         f"Structured page data:\n{compact_json}"
     )
 
     last_err = None
-    best_non_contiguous = None
+    best_fallback = None
 
     for prov in providers:
         client = OpenAI(base_url=prov["base_url"], api_key=prov["api_key"], timeout=35.0)
@@ -476,12 +493,15 @@ def llm_extract_with_fallbacks(bundle: dict, screenshot_b64: str | None) -> dict
 
                 report = normalize_report(parsed)
                 continuous, gap_msg = check_date_continuity(report["values"])
-                if continuous:
+                suspicious_msg = _suspicious_values_reason(report["values"])
+                if continuous and not suspicious_msg:
                     print(f"Extracted via {prov['label']} ({len(report['values'])} contiguous dates).")
                     return report
 
-                print(f"Provider {prov['label']} returned gap ({gap_msg}); saving backup and trying next model...")
-                best_non_contiguous = best_non_contiguous or report
+                reason = gap_msg if not continuous else suspicious_msg
+                print(f"Provider {prov['label']} flagged ({reason}); saving backup and trying next model...")
+                if best_fallback is None or (continuous and not check_date_continuity(best_fallback["values"])[0]):
+                    best_fallback = report
                 break
             except Exception as exc:
                 err_name = type(exc).__name__
@@ -491,9 +511,9 @@ def llm_extract_with_fallbacks(bundle: dict, screenshot_b64: str | None) -> dict
                 if err_code in (401, 402, 403, 404, 429) or err_name in ("RateLimitError", "AuthenticationError", "NotFoundError"):
                     break
 
-    if best_non_contiguous is not None:
-        print("Using best schema-valid fallback report (chart may intentionally omit some date codes).")
-        return best_non_contiguous
+    if best_fallback is not None:
+        print("Using best schema-valid fallback report.")
+        return best_fallback
 
     raise last_err or RuntimeError("All LLM providers failed.")
 
