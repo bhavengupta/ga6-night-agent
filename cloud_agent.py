@@ -121,7 +121,7 @@ def _walk_json(obj, values: dict, assignment_box: list):
         for k, v in obj.items():
             kl = str(k).lower()
             if kl in ("assignment", "assignment_id", "assignmentid", "id") and isinstance(v, str) and len(v.strip()) >= 4:
-                if kl != "id" or "-" in v or "_" in v:
+                if kl != "id" or "-" in v or "_" in v or len(v.strip()) >= 16:
                     assignment_box.append(v.strip())
             if re.fullmatch(r"D\d+", str(k)):
                 num = _parse_int_amount(v)
@@ -157,12 +157,14 @@ def deterministic_extract(bundle: dict) -> dict | None:
 
     js = bundle.get("js_dump", {})
 
-    # 2. Inline JSON script tags
+    # 2. Inline JSON script tags, D3-bound SVG data, and ECharts options
     for raw_json in js.get("jsonScripts", []):
         try:
             _walk_json(json.loads(raw_json), values, assignment_box)
         except Exception:
             pass
+    _walk_json(js.get("d3Data", []), values, assignment_box)
+    _walk_json(js.get("echarts", []), values, assignment_box)
 
     # 3. Chart.js
     for ch in js.get("chartjs", []):
@@ -221,7 +223,7 @@ def deterministic_extract(bundle: dict) -> dict | None:
 
 
 def probe_chart_js(page) -> dict:
-    return page.evaluate("""() => {
+    return page.evaluate(r"""() => {
         const dump = {
             bodyText: document.body ? document.body.innerText.slice(0, 6000) : "",
             jsonScripts: Array.from(document.querySelectorAll('script[type="application/json"]'))
@@ -229,7 +231,7 @@ def probe_chart_js(page) -> dict:
             scripts: Array.from(document.scripts)
                 .filter(s => s.type !== "application/json")
                 .map(s => s.textContent).filter(Boolean).slice(0, 10),
-            chartjs: [], plotly: [], highcharts: [], svgLabels: []
+            chartjs: [], plotly: [], highcharts: [], echarts: [], d3Data: [], svgLabels: []
         };
         if (window.Chart && typeof window.Chart.getChart === "function") {
             document.querySelectorAll("canvas").forEach(c => {
@@ -248,12 +250,33 @@ def probe_chart_js(page) -> dict:
                 })));
             });
         }
-        document.querySelectorAll("svg [aria-label], svg title, svg [data-value], svg [data-date]").forEach(el => {
-            dump.svgLabels.push({
-                tag: el.tagName,
-                text: el.textContent?.trim(),
-                aria: el.getAttribute("aria-label")
+        if (window.echarts && typeof window.echarts.getInstanceByDom === "function") {
+            document.querySelectorAll("div, canvas").forEach(el => {
+                try {
+                    const inst = window.echarts.getInstanceByDom(el);
+                    const opt = inst && inst.getOption();
+                    if (opt) dump.echarts.push({ xAxis: opt.xAxis, series: opt.series });
+                } catch (e) {}
             });
+        }
+        const seenD3 = new Set();
+        document.querySelectorAll("svg circle, svg rect, svg path, svg g").forEach(el => {
+            if (dump.d3Data.length < 150 && el.__data__ !== undefined && el.__data__ !== null) {
+                try {
+                    const s = JSON.stringify(el.__data__);
+                    if (s && s.length < 2000 && !seenD3.has(s)) {
+                        seenD3.add(s);
+                        dump.d3Data.push(el.__data__);
+                    }
+                } catch (e) {}
+            }
+        });
+        document.querySelectorAll("svg [aria-label], svg title, svg [data-value], svg [data-date], svg text").forEach(el => {
+            const text = el.textContent?.trim();
+            const aria = el.getAttribute("aria-label");
+            if (text || aria) {
+                dump.svgLabels.push({ tag: el.tagName, text, aria });
+            }
         });
         return dump;
     }""")
@@ -261,26 +284,52 @@ def probe_chart_js(page) -> dict:
 
 def hover_sweep_chart(page) -> list[str]:
     observations = set()
+    page.evaluate(r"""() => {
+        const lines = (document.body?.innerText || "").split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+        window.__ga6Baseline = new Set(lines);
+    }""")
+
+    def read_tooltip():
+        res = page.evaluate(r"""() => {
+            const tips = Array.from(document.querySelectorAll(
+                '[role="tooltip"], .tooltip, .chartjs-tooltip, .hovertext, .highcharts-tooltip, #tooltip'
+            )).map(e => (e.innerText || e.textContent || "").trim()).filter(Boolean);
+            const base = window.__ga6Baseline || new Set();
+            const curr = (document.body?.innerText || "").split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+            const diff = curr.filter(line => !base.has(line));
+            return { tip: tips.join(" | "), diff: diff.join(" | ") };
+        }""")
+        if res.get("tip"):
+            observations.add(res["tip"])
+        if res.get("diff"):
+            observations.add(res["diff"])
+
+    # 1. Directly hover every SVG data point/bar (catches line-chart peaks and valleys cleanly)
+    svg_points = page.locator("svg circle, svg rect")
+    pt_count = min(svg_points.count(), 120)
+    for idx in range(pt_count):
+        try:
+            box = svg_points.nth(idx).bounding_box()
+            if box and 0 < box["width"] < 300 and box["height"] > 0:
+                page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+                page.wait_for_timeout(20)
+                read_tooltip()
+        except Exception:
+            pass
+
+    # 2. Wide grid sweep across the primary canvas/SVG
     target = page.locator("canvas, svg").first
-    if target.count() == 0:
-        return []
-    box = target.bounding_box()
-    if not box:
-        return []
-    for y_frac in [0.25, 0.45, 0.65, 0.8]:
-        y = box["y"] + box["height"] * y_frac
-        for i in range(80):
-            x = box["x"] + (box["width"] * (i + 0.5) / 80)
-            page.mouse.move(x, y)
-            page.wait_for_timeout(20)
-            tip = page.evaluate("""() => {
-                const els = Array.from(document.querySelectorAll(
-                    '[role="tooltip"], .tooltip, .chartjs-tooltip, .hovertext, .highcharts-tooltip, #tooltip'
-                ));
-                return els.map(e => e.innerText || e.textContent).filter(Boolean).join(" | ");
-            }""")
-            if tip:
-                observations.add(tip.strip())
+    if target.count() > 0:
+        box = target.bounding_box()
+        if box:
+            for y_frac in [0.12, 0.28, 0.45, 0.62, 0.78, 0.90]:
+                y = box["y"] + box["height"] * y_frac
+                for i in range(60):
+                    x = box["x"] + (box["width"] * (i + 0.5) / 60)
+                    page.mouse.move(x, y)
+                    page.wait_for_timeout(15)
+                    read_tooltip()
+
     return sorted(observations)
 
 
@@ -302,6 +351,8 @@ def _build_compact_bundle(bundle: dict) -> dict:
     has_structured = bool(
         bundle.get("network")
         or js.get("jsonScripts")
+        or js.get("d3Data")
+        or js.get("echarts")
         or js.get("chartjs")
         or js.get("plotly")
         or js.get("highcharts")
@@ -311,11 +362,13 @@ def _build_compact_bundle(bundle: dict) -> dict:
         "network": bundle.get("network", [])[:6],
         "bodyText": js.get("bodyText", "")[:3000],
         "jsonScripts": js.get("jsonScripts", [])[:5],
+        "d3Data": js.get("d3Data", [])[:120],
+        "echarts": js.get("echarts", []),
         "chartjs": js.get("chartjs", []),
         "plotly": js.get("plotly", []),
         "highcharts": js.get("highcharts", []),
         "svgLabels": js.get("svgLabels", [])[:120],
-        "tooltips": bundle.get("tooltips", [])[:120],
+        "tooltips": bundle.get("tooltips", [])[:150],
     }
     if not has_structured:
         compact["scripts"] = [s[:2000] for s in js.get("scripts", [])[:4]]
@@ -325,7 +378,7 @@ def _build_compact_bundle(bundle: dict) -> dict:
 def _get_llm_providers() -> list[dict]:
     providers = []
 
-    # 1. Google AI Studio (separate quota from AI Pipe — both verified PASS)
+    # 1. Google AI Studio (separate quota pool from AI Pipe)
     if GEMINI_API_KEY:
         gemini_url = "https://generativelanguage.googleapis.com/v1beta/openai/"
         providers.append({
@@ -345,7 +398,7 @@ def _get_llm_providers() -> list[dict]:
             "vision": True,
         })
 
-    # 2. AI Pipe / OpenAI backup (both verified PASS)
+    # 2. AI Pipe / OpenAI backup
     if LLM_API_KEY:
         providers.append({
             "label": "openai/gpt-6-luna",
@@ -391,7 +444,7 @@ def llm_extract_with_fallbacks(bundle: dict, screenshot_b64: str | None) -> dict
         client = OpenAI(base_url=prov["base_url"], api_key=prov["api_key"], timeout=35.0)
         attempts = [
             (prov["vision"] and bool(screenshot_b64), prov["extra"]),
-            (False, {}),  # Graceful degrade if endpoint rejects image_url or extra params
+            (False, {}),
         ]
         if not attempts[0][0] and not attempts[0][1]:
             attempts = [attempts[1]]
@@ -459,7 +512,7 @@ def push_to_public_repo(report: dict) -> str:
         "extract.txt": (
             "Headless Playwright + deterministic/multimodal LLM cloud agent (GitHub Actions):\n"
             "1. Polled GA6 every 25s using authenticated browser storage state.\n"
-            "2. Captured network JSON, Chart.js/Plotly/Highcharts/SVG DOM, hover tooltips, and in-memory chart screenshot.\n"
+            "2. Captured network payloads, D3/ECharts/Chart.js/Plotly/Highcharts/SVG DOM, hover tooltips, and in-memory chart screenshot.\n"
             "3. Extracted and schema-validated whole-dollar integers per date code with multi-provider fallback, then pushed an atomic commit.\n"
         ),
     }
@@ -476,8 +529,11 @@ def push_to_public_repo(report: dict) -> str:
     git("config", "user.name", "ga6-chart-watcher")
     git("config", "user.email", "actions@users.noreply.github.com")
     git("add", "report.json", "README.md", "extract.txt")
-    git("commit", "-m", f"Publish report for {report['assignment']}")
-    git("push", "origin", "HEAD")
+    if git("status", "--porcelain"):
+        git("commit", "-m", f"Publish report for {report['assignment']}")
+        git("push", "origin", "HEAD")
+    else:
+        print("Report unchanged from latest commit; reusing existing permalink.")
     sha = git("rev-parse", "HEAD")
     return f"https://github.com/{PUBLIC_REPO}/blob/{sha}/report.json"
 
@@ -518,6 +574,7 @@ def main():
 
             if "No chart currently available" in body:
                 skip_deterministic = False
+                submitted_payloads.clear()
                 print(f"[{time.strftime('%H:%M:%S')}] Closed. Sleeping {POLL_SECONDS}s...")
                 time.sleep(POLL_SECONDS)
                 continue
@@ -552,11 +609,11 @@ def main():
             def on_response(resp):
                 try:
                     ctype = resp.headers.get("content-type", "")
-                    if any(t in ctype for t in ("json", "text", "javascript")):
-                        if any(k in resp.url for k in ("questionData", "api", "chart")):
+                    if any(t in ctype for t in ("json", "csv", "text/plain", "javascript")):
+                        if not any(skip in resp.url for skip in ("google", "analytics", "gtag", "fonts", "cdn.jsdelivr", "cdnjs")):
                             network_payloads.append({
                                 "url_path": resp.url.split("?")[0],
-                                "body": resp.text()[:20000],
+                                "body": resp.text()[:25000],
                             })
                 except Exception:
                     pass
@@ -602,9 +659,12 @@ def main():
 
             payload_sig = json.dumps(report, sort_keys=True)
             if payload_sig in submitted_payloads:
-                print("Identical payload already rejected in this window; switching to LLM vision on next pass.")
-                skip_deterministic = True
-                time.sleep(10)
+                if used_deterministic:
+                    print("Deterministic payload already submitted without 1/1; switching to multimodal LLM fallback.")
+                    skip_deterministic = True
+                else:
+                    print("Identical payload already submitted in this window; waiting 15s before re-checking.")
+                    time.sleep(15)
                 continue
 
             permalink = push_to_public_repo(report)
@@ -613,11 +673,12 @@ def main():
 
             page.locator("input[type='url'], input[type='text']").last.fill(permalink)
             page.get_by_role("button", name=re.compile("Submit and grade", re.I)).first.click()
-            page.wait_for_timeout(5000)
 
-            if "Best score: 1" in page.inner_text("body"):
-                print("SUCCESS: 1/1 achieved!")
-                sys.exit(0)
+            for _ in range(3):
+                page.wait_for_timeout(5000)
+                if "Best score: 1" in page.inner_text("body"):
+                    print("SUCCESS: 1/1 achieved!")
+                    sys.exit(0)
 
             if used_deterministic:
                 print("Deterministic submission did not score 1/1; switching to multimodal LLM fallback.")
