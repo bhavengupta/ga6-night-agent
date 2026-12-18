@@ -428,22 +428,12 @@ def _build_compact_bundle(bundle: dict) -> dict:
 
 
 def _get_llm_providers() -> list[dict]:
-    """4 independent free-tier quota pools interleaved for accuracy and zero single-provider lockouts."""
+    """Verified HTTP 200 free-tier pools ordered by speed + cross-family diversity."""
     providers = []
     gemini_url = "https://generativelanguage.googleapis.com/v1beta/openai/"
     openrouter_headers = {"X-Title": "GA6-Chart-Watcher"}
 
-    # 1. Gemini Hydrogen + Flash-Lite (separate per-model free buckets)
     if GEMINI_API_KEY:
-        providers.append({
-            "label": "gemini-4-hydrogen",
-            "model": "gemini-4-hydrogen",
-            "base_url": gemini_url,
-            "api_key": GEMINI_API_KEY,
-            "extra": {"reasoning_effort": "low"},
-            "vision": True,
-            "max_chars": 14000,
-        })
         providers.append({
             "label": "gemini-3.5-flash-lite",
             "model": "gemini-3.5-flash-lite",
@@ -454,7 +444,6 @@ def _get_llm_providers() -> list[dict]:
             "max_chars": 14000,
         })
 
-    # 2. OpenRouter independent free Vision pool
     if OPENROUTER_API_KEY:
         providers.append({
             "label": "openrouter/nemotron-3.5-super-vl:free",
@@ -467,7 +456,6 @@ def _get_llm_providers() -> list[dict]:
             "max_chars": 14000,
         })
 
-    # 3. AI Pipe OpenAI Vision (student quota)
     if LLM_API_KEY:
         providers.append({
             "label": "openai/gpt-6-luna",
@@ -479,7 +467,6 @@ def _get_llm_providers() -> list[dict]:
             "max_chars": 14000,
         })
 
-    # 4. Separate high-quota Gemini 3.1 Flash-Lite + 3.8 Flash
     if GEMINI_API_KEY:
         providers.append({
             "label": "gemini-3.1-flash-lite",
@@ -490,17 +477,7 @@ def _get_llm_providers() -> list[dict]:
             "vision": True,
             "max_chars": 14000,
         })
-        providers.append({
-            "label": "gemini-3.8-flash",
-            "model": "gemini-3.8-flash",
-            "base_url": gemini_url,
-            "api_key": GEMINI_API_KEY,
-            "extra": {"temperature": 0},
-            "vision": True,
-            "max_chars": 14000,
-        })
 
-    # 5. OpenRouter auto-routed free pool
     if OPENROUTER_API_KEY:
         providers.append({
             "label": "openrouter/free",
@@ -513,7 +490,6 @@ def _get_llm_providers() -> list[dict]:
             "max_chars": 14000,
         })
 
-    # 6. Groq free tier (trimmed to stay safely under 8K TPM)
     if GROQ_API_KEY:
         providers.append({
             "label": "groq/gpt-oss-120b",
@@ -543,14 +519,22 @@ def _get_llm_providers() -> list[dict]:
             "max_chars": 9000,
         })
 
-    # 7. AI Pipe lightweight Vision fallback
-    if LLM_API_KEY:
+    if GEMINI_API_KEY:
         providers.append({
-            "label": "openai/gpt-4o-mini",
-            "model": "gpt-4o-mini",
-            "base_url": LLM_BASE_URL,
-            "api_key": LLM_API_KEY,
+            "label": "gemini-3.8-flash",
+            "model": "gemini-3.8-flash",
+            "base_url": gemini_url,
+            "api_key": GEMINI_API_KEY,
             "extra": {"temperature": 0},
+            "vision": True,
+            "max_chars": 14000,
+        })
+        providers.append({
+            "label": "gemini-4-hydrogen",
+            "model": "gemini-4-hydrogen",
+            "base_url": gemini_url,
+            "api_key": GEMINI_API_KEY,
+            "extra": {"reasoning_effort": "low"},
             "vision": True,
             "max_chars": 14000,
         })
@@ -700,6 +684,11 @@ def llm_extract_with_fallbacks(
                 if err_code in (401, 402, 403, 404) or err_name in ("AuthenticationError", "NotFoundError"):
                     PROVIDER_COOLDOWN_UNTIL[prov["label"]] = time.time() + 3600
                     print(f"Provider {prov['label']} disabled 1h ({err_name} {err_code}): {detail}")
+                    last_err = exc
+                    break
+                if "timeout" in err_name.lower() or "timed out" in detail.lower():
+                    PROVIDER_COOLDOWN_UNTIL[prov["label"]] = time.time() + 180
+                    print(f"Provider {prov['label']} timed out (cooldown 180s): {detail}")
                     last_err = exc
                     break
                 print(f"Provider {prov['label']} error ({err_name} {err_code}): {detail}")
