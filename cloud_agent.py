@@ -20,6 +20,8 @@ GH_PAT = os.environ["GH_PAT"]
 LLM_BASE_URL = os.getenv("OPENAI_BASE_URL", "https://aipipe.org/openai/v1").rstrip("/")
 LLM_API_KEY = os.getenv("OPENAI_API_KEY", "").strip()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY", "").strip()
+GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
 
 POLL_SECONDS = 25
 MAX_RUNTIME_SECONDS = 5 * 3600  # 5 hours (safely under 6h GitHub Actions limit)
@@ -30,7 +32,11 @@ FORBIDDEN_PATTERNS = [
     r"github_pat_[A-Za-z0-9_]+",
     r"sk-[A-Za-z0-9_\-]+",
     r"AIza[0-9A-Za-z_\-]{20,}",
+    r"gsk_[A-Za-z0-9_]+",
 ]
+
+# Per-provider cooldown timestamps so 429 models back off instead of getting hammered
+PROVIDER_COOLDOWN_UNTIL: dict[str, float] = {}
 
 
 def mask_in_logs(value: str | None):
@@ -39,11 +45,36 @@ def mask_in_logs(value: str | None):
         print(f"::add-mask::{value}", flush=True)
 
 
+def sanitize_log_text(text: str, max_len: int = 180) -> str:
+    cleaned = re.sub(r"\s+", " ", str(text or "")).strip()
+    for pat in FORBIDDEN_PATTERNS:
+        cleaned = re.sub(pat, "[REDACTED]", cleaned, flags=re.I)
+    return cleaned[:max_len]
+
+
 def restore_session() -> str:
     raw = base64.b64decode(os.environ["GA6_STORAGE_STATE"])
     path = Path("/tmp/storage_state.json")
     path.write_bytes(raw)
     return str(path)
+
+
+def safe_goto(page, url: str, timeout_ms: int = 25000):
+    """Navigate with networkidle, falling back cleanly if background polling keeps the network busy."""
+    try:
+        page.goto(url, wait_until="networkidle", timeout=timeout_ms)
+    except Exception:
+        if page.url == "about:blank":
+            page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+        else:
+            page.wait_for_load_state("domcontentloaded", timeout=timeout_ms)
+
+
+def is_full_score(body_text: str) -> bool:
+    return bool(
+        re.search(r"Best score:\s*1(?:\.0+)?\b", body_text)
+        or re.search(r"Best mark:\s*1(?:\.0+)?\s*out of\s*1\b", body_text, re.I)
+    )
 
 
 def _coerce_exact_int(val):
@@ -163,7 +194,6 @@ def deterministic_extract(bundle: dict) -> dict | None:
     values: dict[str, int] = {}
     assignment_box: list[str] = []
 
-    # 1. Intercepted network JSON payloads
     for item in bundle.get("network", []):
         try:
             _walk_json(json.loads(item.get("body", "")), values, assignment_box)
@@ -172,7 +202,6 @@ def deterministic_extract(bundle: dict) -> dict | None:
 
     js = bundle.get("js_dump", {})
 
-    # 2. Inline JSON script tags, D3-bound SVG data, and ECharts options
     for raw_json in js.get("jsonScripts", []):
         try:
             _walk_json(json.loads(raw_json), values, assignment_box)
@@ -181,7 +210,6 @@ def deterministic_extract(bundle: dict) -> dict | None:
     _walk_json(js.get("d3Data", []), values, assignment_box)
     _walk_json(js.get("echarts", []), values, assignment_box)
 
-    # 3. Chart.js
     for ch in js.get("chartjs", []):
         labels = ch.get("labels") or []
         for ds in ch.get("datasets") or []:
@@ -191,7 +219,6 @@ def deterministic_extract(bundle: dict) -> dict | None:
                     if num is not None:
                         values[str(lbl).strip()] = num
 
-    # 4. Plotly
     for traces in js.get("plotly", []):
         for tr in traces if isinstance(traces, list) else []:
             for lbl, raw in zip(tr.get("x") or [], tr.get("y") or []):
@@ -200,7 +227,6 @@ def deterministic_extract(bundle: dict) -> dict | None:
                     if num is not None:
                         values[str(lbl).strip()] = num
 
-    # 5. Highcharts
     for series_list in js.get("highcharts", []):
         for s in series_list if isinstance(series_list, list) else []:
             for pt in s.get("data") or []:
@@ -210,7 +236,6 @@ def deterministic_extract(bundle: dict) -> dict | None:
                     if num is not None:
                         values[lbl] = num
 
-    # 6. Tooltips & SVG labels fallback
     text_sources = list(bundle.get("tooltips", []))
     text_sources.extend(
         f"{x.get('aria') or ''} {x.get('text') or ''}" for x in js.get("svgLabels", [])
@@ -221,19 +246,33 @@ def deterministic_extract(bundle: dict) -> dict | None:
             if num is not None:
                 values.setdefault(d_key, num)
 
-    # 7. Assignment ID from visible page text
     if not assignment_box:
         body_text = js.get("bodyText", "")
         m = re.search(r"Assignment(?:\s*ID)?\s*[:#\-]\s*([A-Za-z0-9][A-Za-z0-9_\-]{3,})", body_text, re.I)
         if m:
             assignment_box.append(m.group(1).strip())
+        else:
+            m_hex = re.search(r"\b([0-9a-f]{24})\b", body_text)
+            if m_hex:
+                assignment_box.append(m_hex.group(1))
 
     if assignment_box and len(values) >= 2:
         candidate = normalize_report({"assignment": assignment_box[0], "values": values})
-        ok, _ = validate_payload(candidate)
-        continuous, _ = check_date_continuity(candidate["values"])
+        ok, ok_msg = validate_payload(candidate)
+        continuous, gap_msg = check_date_continuity(candidate["values"])
         if ok and continuous:
             return candidate
+        print(
+            f"Deterministic partial match rejected (ok={ok}:{ok_msg}, continuous={continuous}:{gap_msg}, "
+            f"values={len(values)})."
+        )
+    else:
+        print(
+            f"Deterministic miss (assignments={len(assignment_box)}, values={len(values)}, "
+            f"net={len(bundle.get('network', []))}, d3={len(js.get('d3Data', []))}, "
+            f"chartjs={len(js.get('chartjs', []))}, echarts={len(js.get('echarts', []))}, "
+            f"tooltips={len(bundle.get('tooltips', []))}, svg={len(js.get('svgLabels', []))})."
+        )
     return None
 
 
@@ -319,7 +358,6 @@ def hover_sweep_chart(page) -> list[str]:
         if res.get("diff"):
             observations.add(res["diff"])
 
-    # 1. Directly hover every SVG data point/bar (catches line-chart peaks and valleys cleanly)
     svg_points = page.locator("svg circle, svg rect")
     pt_count = min(svg_points.count(), 120)
     for idx in range(pt_count):
@@ -332,7 +370,6 @@ def hover_sweep_chart(page) -> list[str]:
         except Exception:
             pass
 
-    # 2. Wide grid sweep across the primary canvas/SVG
     target = page.locator("canvas, svg").first
     if target.count() > 0:
         box = target.bounding_box()
@@ -373,7 +410,6 @@ def _build_compact_bundle(bundle: dict) -> dict:
         or js.get("highcharts")
         or bundle.get("tooltips")
     )
-    # Place high-signal chart structures and tooltips first so verbose network payloads never truncate them
     compact = {
         "bodyText": js.get("bodyText", "")[:2500],
         "tooltips": bundle.get("tooltips", [])[:150],
@@ -392,11 +428,13 @@ def _build_compact_bundle(bundle: dict) -> dict:
 
 
 def _get_llm_providers() -> list[dict]:
+    """4 independent free-tier quota pools interleaved for accuracy and zero single-provider lockouts."""
     providers = []
+    gemini_url = "https://generativelanguage.googleapis.com/v1beta/openai/"
+    openrouter_headers = {"X-Title": "GA6-Chart-Watcher"}
 
-    # 1. Google AI Studio (separate quota pool from AI Pipe)
+    # 1. Gemini Hydrogen + Flash-Lite (separate per-model free buckets)
     if GEMINI_API_KEY:
-        gemini_url = "https://generativelanguage.googleapis.com/v1beta/openai/"
         providers.append({
             "label": "gemini-4-hydrogen",
             "model": "gemini-4-hydrogen",
@@ -404,17 +442,32 @@ def _get_llm_providers() -> list[dict]:
             "api_key": GEMINI_API_KEY,
             "extra": {"reasoning_effort": "low"},
             "vision": True,
+            "max_chars": 14000,
         })
         providers.append({
-            "label": "gemini-3.8-flash",
-            "model": "gemini-3.8-flash",
+            "label": "gemini-3.5-flash-lite",
+            "model": "gemini-3.5-flash-lite",
             "base_url": gemini_url,
             "api_key": GEMINI_API_KEY,
             "extra": {"temperature": 0},
             "vision": True,
+            "max_chars": 14000,
         })
 
-    # 2. AI Pipe / OpenAI backup
+    # 2. OpenRouter independent free Vision pool
+    if OPENROUTER_API_KEY:
+        providers.append({
+            "label": "openrouter/nemotron-3.5-super-vl:free",
+            "model": "nvidia/nemotron-3.5-super-vl:free",
+            "base_url": "https://openrouter.ai/api/v1",
+            "api_key": OPENROUTER_API_KEY,
+            "extra": {"temperature": 0},
+            "headers": openrouter_headers,
+            "vision": True,
+            "max_chars": 14000,
+        })
+
+    # 3. AI Pipe OpenAI Vision (student quota)
     if LLM_API_KEY:
         providers.append({
             "label": "openai/gpt-6-luna",
@@ -423,7 +476,75 @@ def _get_llm_providers() -> list[dict]:
             "api_key": LLM_API_KEY,
             "extra": {"reasoning_effort": "low"},
             "vision": True,
+            "max_chars": 14000,
         })
+
+    # 4. Separate high-quota Gemini 3.1 Flash-Lite + 3.8 Flash
+    if GEMINI_API_KEY:
+        providers.append({
+            "label": "gemini-3.1-flash-lite",
+            "model": "gemini-3.1-flash-lite",
+            "base_url": gemini_url,
+            "api_key": GEMINI_API_KEY,
+            "extra": {"temperature": 0},
+            "vision": True,
+            "max_chars": 14000,
+        })
+        providers.append({
+            "label": "gemini-3.8-flash",
+            "model": "gemini-3.8-flash",
+            "base_url": gemini_url,
+            "api_key": GEMINI_API_KEY,
+            "extra": {"temperature": 0},
+            "vision": True,
+            "max_chars": 14000,
+        })
+
+    # 5. OpenRouter auto-routed free pool
+    if OPENROUTER_API_KEY:
+        providers.append({
+            "label": "openrouter/free",
+            "model": "openrouter/free",
+            "base_url": "https://openrouter.ai/api/v1",
+            "api_key": OPENROUTER_API_KEY,
+            "extra": {"temperature": 0},
+            "headers": openrouter_headers,
+            "vision": True,
+            "max_chars": 14000,
+        })
+
+    # 6. Groq free tier (trimmed to stay safely under 8K TPM)
+    if GROQ_API_KEY:
+        providers.append({
+            "label": "groq/gpt-oss-120b",
+            "model": "openai/gpt-oss-120b",
+            "base_url": "https://api.groq.com/openai/v1",
+            "api_key": GROQ_API_KEY,
+            "extra": {"temperature": 0},
+            "vision": False,
+            "max_chars": 9000,
+        })
+        providers.append({
+            "label": "groq/qwen3.8-27b",
+            "model": "qwen/qwen3.8-27b",
+            "base_url": "https://api.groq.com/openai/v1",
+            "api_key": GROQ_API_KEY,
+            "extra": {"temperature": 0},
+            "vision": False,
+            "max_chars": 9000,
+        })
+        providers.append({
+            "label": "groq/gpt-oss-20b",
+            "model": "openai/gpt-oss-20b",
+            "base_url": "https://api.groq.com/openai/v1",
+            "api_key": GROQ_API_KEY,
+            "extra": {"temperature": 0},
+            "vision": False,
+            "max_chars": 9000,
+        })
+
+    # 7. AI Pipe lightweight Vision fallback
+    if LLM_API_KEY:
         providers.append({
             "label": "openai/gpt-4o-mini",
             "model": "gpt-4o-mini",
@@ -431,46 +552,108 @@ def _get_llm_providers() -> list[dict]:
             "api_key": LLM_API_KEY,
             "extra": {"temperature": 0},
             "vision": True,
+            "max_chars": 14000,
         })
 
     return providers
 
 
-def llm_extract_with_fallbacks(bundle: dict, screenshot_b64: str | None) -> dict:
-    providers = _get_llm_providers()
+def _register_rate_limit_cooldown(label: str, exc: Exception) -> int:
+    msg = str(exc).lower()
+    headers = getattr(getattr(exc, "response", None), "headers", None) or {}
+    retry_after_raw = headers.get("retry-after") or headers.get("Retry-After")
+
+    if any(tok in msg for tok in ("perday", "per day", "daily", "limit: 0", "insufficient_quota", "exceeded your current quota", "budget", "billing")):
+        cooldown = 1800
+    else:
+        cooldown = 65
+        if retry_after_raw:
+            try:
+                cooldown = max(30, min(300, int(float(retry_after_raw)) + 2))
+            except ValueError:
+                pass
+        else:
+            m = re.search(r"retry(?:\s+in|\s+after)?\s+(\d+(?:\.\d+)?)\s*s", msg)
+            if m:
+                cooldown = max(30, min(300, int(float(m.group(1))) + 2))
+
+    PROVIDER_COOLDOWN_UNTIL[label] = time.time() + cooldown
+    return cooldown
+
+
+def soonest_provider_wait(skip_labels: set[str] | None = None) -> int | None:
+    now = time.time()
+    skip = skip_labels or set()
+    waits = []
+    for prov in _get_llm_providers():
+        if prov["label"] in skip:
+            continue
+        until = PROVIDER_COOLDOWN_UNTIL.get(prov["label"], 0.0)
+        if until <= now:
+            return 0
+        waits.append(int(until - now))
+    return min(waits) if waits else None
+
+
+def llm_extract_with_fallbacks(
+    bundle: dict,
+    screenshot_b64: str | None,
+    skip_labels: set[str] | None = None,
+) -> tuple[dict, str] | tuple[None, None]:
+    all_providers = _get_llm_providers()
+    if not all_providers:
+        raise RuntimeError("No LLM API keys configured (set GEMINI_API_KEY, OPENROUTER_API_KEY, GROQ_API_KEY, or OPENAI_API_KEY).")
+
+    skip = skip_labels or set()
+    untried = [p for p in all_providers if p["label"] not in skip]
+    if not untried:
+        return None, None
+
+    now = time.time()
+    providers = [p for p in untried if PROVIDER_COOLDOWN_UNTIL.get(p["label"], 0.0) <= now]
     if not providers:
-        raise RuntimeError("No LLM API keys configured (set GEMINI_API_KEY and/or OPENAI_API_KEY).")
+        wait_s = soonest_provider_wait(skip) or 60
+        raise RuntimeError(f"ALL_COOLDOWN:{wait_s}")
 
-    compact_json = json.dumps(_build_compact_bundle(bundle))[:16000]
-    prompt = (
-        "Extract the exact chart data from the structured dump AND the attached chart image.\n"
-        'Return ONLY valid JSON matching this schema: {"assignment": "<exact ID string>", "values": {"D01": <integer>, "D02": <integer>}}\n'
-        "Rules:\n"
-        "1. Every date value must be an exact whole-dollar integer (no decimals, no commas, no $).\n"
-        "2. Do NOT copy placeholder text or invent/guess numbers—read exact values from the data, tooltips, or chart.\n"
-        "3. Include EVERY single date code shown on the chart (do not skip any date).\n"
-        "4. Copy the exact assignment ID shown on the page.\n"
-        "5. Never include emails, URLs, or tokens.\n\n"
-        f"Structured page data:\n{compact_json}"
-    )
-
+    compact_raw = json.dumps(_build_compact_bundle(bundle))
     last_err = None
-    best_fallback = None
+    best_fallback: tuple[dict, str] | None = None
 
     for prov in providers:
-        client = OpenAI(base_url=prov["base_url"], api_key=prov["api_key"], timeout=35.0)
-        attempts = [
-            (prov["vision"] and bool(screenshot_b64), prov["extra"]),
-            (False, {}),
-        ]
-        if not attempts[0][0] and not attempts[0][1]:
-            attempts = [attempts[1]]
+        compact_json = compact_raw[:prov.get("max_chars", 14000)]
+        prompt = (
+            "Extract the exact chart data from the structured dump AND the attached chart image (if provided).\n"
+            'Return ONLY valid JSON matching this schema: {"assignment": "<exact ID string>", "values": {"D01": <integer>, "D02": <integer>}}\n'
+            "Rules:\n"
+            "1. Every date value must be an exact whole-dollar integer (no decimals, no commas, no $).\n"
+            "2. Do NOT copy placeholder text or invent/guess numbers—read exact values from the data, tooltips, or chart.\n"
+            "3. Include EVERY single date code shown on the chart (do not skip any date).\n"
+            "4. Copy the exact assignment ID shown on the page.\n"
+            "5. Never include emails, URLs, or tokens.\n\n"
+            f"Structured page data:\n{compact_json}"
+        )
 
-        for use_vision, extra_kwargs in attempts:
+        # max_retries=0 stops hidden SDK retry storms that blow past free-tier RPM/RPD caps
+        client = OpenAI(
+            base_url=prov["base_url"],
+            api_key=prov["api_key"],
+            timeout=40.0,
+            max_retries=0,
+            default_headers=prov.get("headers") or {},
+        )
+        attempts = [
+            (prov["vision"] and bool(screenshot_b64), True, prov["extra"]),
+            (prov["vision"] and bool(screenshot_b64), False, {}),
+            (False, False, {}),
+        ]
+        if not (prov["vision"] and bool(screenshot_b64)):
+            attempts = [(False, True, prov["extra"]), (False, False, {})]
+
+        for use_vision, use_json_mode, extra_kwargs in attempts:
             if use_vision:
                 content = [
                     {"type": "text", "text": prompt},
-                    {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{screenshot_b64}"}},
+                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{screenshot_b64}"}},
                 ]
             else:
                 content = prompt
@@ -478,10 +661,12 @@ def llm_extract_with_fallbacks(bundle: dict, screenshot_b64: str | None) -> dict
             try:
                 kwargs = {
                     "model": prov["model"],
-                    "response_format": {"type": "json_object"},
                     "messages": [{"role": "user", "content": content}],
                     **extra_kwargs,
                 }
+                if use_json_mode:
+                    kwargs["response_format"] = {"type": "json_object"}
+
                 resp = client.chat.completions.create(**kwargs)
                 raw = resp.choices[0].message.content or ""
                 parsed = _strip_and_parse_json(raw)
@@ -496,26 +681,35 @@ def llm_extract_with_fallbacks(bundle: dict, screenshot_b64: str | None) -> dict
                 suspicious_msg = _suspicious_values_reason(report["values"])
                 if continuous and not suspicious_msg:
                     print(f"Extracted via {prov['label']} ({len(report['values'])} contiguous dates).")
-                    return report
+                    return report, prov["label"]
 
                 reason = gap_msg if not continuous else suspicious_msg
                 print(f"Provider {prov['label']} flagged ({reason}); saving backup and trying next model...")
-                if best_fallback is None or (continuous and not check_date_continuity(best_fallback["values"])[0]):
-                    best_fallback = report
+                if best_fallback is None or (continuous and not check_date_continuity(best_fallback[0]["values"])[0]):
+                    best_fallback = (report, prov["label"])
                 break
             except Exception as exc:
                 err_name = type(exc).__name__
                 err_code = getattr(exc, "status_code", "")
-                print(f"Provider {prov['label']} error ({err_name} {err_code}).")
-                last_err = exc
-                if err_code in (401, 402, 403, 404, 429) or err_name in ("RateLimitError", "AuthenticationError", "NotFoundError"):
+                detail = sanitize_log_text(exc)
+                if err_code == 429 or err_name == "RateLimitError":
+                    cd = _register_rate_limit_cooldown(prov["label"], exc)
+                    print(f"Provider {prov['label']} 429 (cooldown {cd}s): {detail}")
+                    last_err = exc
                     break
+                if err_code in (401, 402, 403, 404) or err_name in ("AuthenticationError", "NotFoundError"):
+                    PROVIDER_COOLDOWN_UNTIL[prov["label"]] = time.time() + 3600
+                    print(f"Provider {prov['label']} disabled 1h ({err_name} {err_code}): {detail}")
+                    last_err = exc
+                    break
+                print(f"Provider {prov['label']} error ({err_name} {err_code}): {detail}")
+                last_err = exc
 
     if best_fallback is not None:
-        print("Using best schema-valid fallback report.")
+        print(f"Using best schema-valid fallback report from {best_fallback[1]}.")
         return best_fallback
 
-    raise last_err or RuntimeError("All LLM providers failed.")
+    raise last_err or RuntimeError("All remaining LLM providers failed.")
 
 
 def push_to_public_repo(report: dict) -> str:
@@ -533,7 +727,7 @@ def push_to_public_repo(report: dict) -> str:
             "Headless Playwright + deterministic/multimodal LLM cloud agent (GitHub Actions):\n"
             "1. Polled GA6 every 25s using authenticated browser storage state.\n"
             "2. Captured network payloads, D3/ECharts/Chart.js/Plotly/Highcharts/SVG DOM, hover tooltips, and in-memory chart screenshot.\n"
-            "3. Extracted and schema-validated whole-dollar integers per date code with multi-provider fallback, then pushed an atomic commit.\n"
+            "3. Extracted and schema-validated whole-dollar integers per date code across independent free-tier providers with rate-limit backoff, then pushed an atomic commit.\n"
         ),
     }
 
@@ -558,17 +752,69 @@ def push_to_public_repo(report: dict) -> str:
     return f"https://github.com/{PUBLIC_REPO}/blob/{sha}/report.json"
 
 
+def scrape_chart(context, chart_url: str, settle_ms: int = 2500) -> tuple[dict, str]:
+    chart_page = context.new_page()
+    network_payloads = []
+
+    def on_response(resp):
+        try:
+            ctype = resp.headers.get("content-type", "")
+            if any(t in ctype for t in ("json", "csv", "text/plain", "javascript")):
+                if not any(skip in resp.url for skip in ("google", "analytics", "gtag", "fonts", "cdn.jsdelivr", "cdnjs")):
+                    network_payloads.append({
+                        "url_path": resp.url.split("?")[0],
+                        "body": resp.text()[:25000],
+                    })
+        except Exception:
+            pass
+
+    chart_page.on("response", on_response)
+
+    try:
+        safe_goto(chart_page, chart_url)
+        chart_page.wait_for_timeout(settle_ms)
+        jpg_bytes = chart_page.screenshot(type="jpeg", quality=80, full_page=True)
+        screenshot_b64 = base64.b64encode(jpg_bytes).decode("ascii")
+        bundle = {
+            "network": network_payloads,
+            "js_dump": probe_chart_js(chart_page),
+            "tooltips": hover_sweep_chart(chart_page),
+        }
+        return bundle, screenshot_b64
+    finally:
+        if not chart_page.is_closed():
+            chart_page.close()
+
+
 def main():
     start = time.time()
     state_path = restore_session()
+    print("Configured LLM providers:", [p["label"] for p in _get_llm_providers()])
+
+    cached_url: str | None = None
+    cached_bundle: dict | None = None
+    cached_screenshot_b64: str | None = None
     skip_deterministic = False
+    tried_providers: set[str] = set()
     submitted_payloads: set[str] = set()
+    rescrape_done = False
+
+    def reset_window_state():
+        nonlocal cached_url, cached_bundle, cached_screenshot_b64
+        nonlocal skip_deterministic, rescrape_done
+        cached_url = None
+        cached_bundle = None
+        cached_screenshot_b64 = None
+        skip_deterministic = False
+        tried_providers.clear()
+        submitted_payloads.clear()
+        rescrape_done = False
 
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
         context = browser.new_context(storage_state=state_path)
         page = context.new_page()
-        page.goto(GA6_URL, wait_until="networkidle")
+        safe_goto(page, GA6_URL)
 
         while time.time() - start < MAX_RUNTIME_SECONDS:
             if "accounts.google.com" in page.url:
@@ -584,17 +830,17 @@ def main():
                 body = page.inner_text("body")
             except Exception as exc:
                 print(f"[{time.strftime('%H:%M:%S')}] Page read error ({type(exc).__name__}). Reloading GA6...")
-                page.goto(GA6_URL, wait_until="networkidle")
+                safe_goto(page, GA6_URL)
                 time.sleep(POLL_SECONDS)
                 continue
 
-            if "Best score: 1" in body:
+            if is_full_score(body):
                 print("Already scored 1/1. Stopping.")
                 sys.exit(0)
 
             if "No chart currently available" in body:
-                skip_deterministic = False
-                submitted_payloads.clear()
+                if cached_url is not None:
+                    reset_window_state()
                 print(f"[{time.strftime('%H:%M:%S')}] Closed. Sleeping {POLL_SECONDS}s...")
                 time.sleep(POLL_SECONDS)
                 continue
@@ -607,7 +853,7 @@ def main():
                 href = chart_link.first.get_attribute("href", timeout=5000)
             except Exception:
                 print(f"[{time.strftime('%H:%M:%S')}] Page glitch or loading state (no chart link found). Reloading GA6...")
-                page.goto(GA6_URL, wait_until="networkidle")
+                safe_goto(page, GA6_URL)
                 time.sleep(POLL_SECONDS)
                 continue
 
@@ -616,95 +862,120 @@ def main():
                 time.sleep(POLL_SECONDS)
                 continue
 
-            print(f"[{time.strftime('%H:%M:%S')}] WINDOW OPEN!")
             origin = "/".join(page.url.split("/")[:3])
             chart_url = href if href.startswith("http") else (origin + href)
             mask_in_logs(href)
             mask_in_logs(chart_url)
 
-            chart_page = context.new_page()
-            network_payloads = []
-            screenshot_b64 = None
+            if chart_url != cached_url:
+                reset_window_state()
+                cached_url = chart_url
+                print(f"[{time.strftime('%H:%M:%S')}] WINDOW OPEN!")
 
-            def on_response(resp):
+            if cached_bundle is None:
                 try:
-                    ctype = resp.headers.get("content-type", "")
-                    if any(t in ctype for t in ("json", "csv", "text/plain", "javascript")):
-                        if not any(skip in resp.url for skip in ("google", "analytics", "gtag", "fonts", "cdn.jsdelivr", "cdnjs")):
-                            network_payloads.append({
-                                "url_path": resp.url.split("?")[0],
-                                "body": resp.text()[:25000],
-                            })
-                except Exception:
-                    pass
-
-            chart_page.on("response", on_response)
+                    settle = 3500 if rescrape_done else 2500
+                    cached_bundle, cached_screenshot_b64 = scrape_chart(context, chart_url, settle_ms=settle)
+                    print(f"[{time.strftime('%H:%M:%S')}] Chart scraped and cached for this window.")
+                except Exception as exc:
+                    print(f"Chart page scrape error ({type(exc).__name__}). Retrying in 10s...")
+                    time.sleep(10)
+                    continue
 
             try:
-                chart_page.goto(chart_url, wait_until="networkidle")
-                chart_page.wait_for_timeout(2000)
-                png_bytes = chart_page.screenshot(full_page=True)
-                screenshot_b64 = base64.b64encode(png_bytes).decode("ascii")
-                bundle = {
-                    "network": network_payloads,
-                    "js_dump": probe_chart_js(chart_page),
-                    "tooltips": hover_sweep_chart(chart_page),
-                }
-            except Exception as exc:
-                print(f"Chart page scrape error ({type(exc).__name__}). Retrying in 10s...")
-                time.sleep(10)
-                continue
-            finally:
-                if not chart_page.is_closed():
-                    chart_page.close()
-
-            try:
-                report = None if skip_deterministic else deterministic_extract(bundle)
+                report = None if skip_deterministic else deterministic_extract(cached_bundle)
                 used_deterministic = report is not None
+                active_provider = "deterministic" if used_deterministic else None
+
                 if used_deterministic:
                     print(f"Extracted deterministically ({len(report['values'])} dates, 0 LLM calls).")
                 else:
-                    report = llm_extract_with_fallbacks(bundle, screenshot_b64)
+                    report, active_provider = llm_extract_with_fallbacks(
+                        cached_bundle,
+                        cached_screenshot_b64,
+                        skip_labels=tried_providers,
+                    )
+                    if report is None:
+                        if not rescrape_done:
+                            print("All models tried without 1/1; running one fresh chart re-scrape in case data loaded late...")
+                            cached_bundle = None
+                            cached_screenshot_b64 = None
+                            skip_deterministic = False
+                            tried_providers.clear()
+                            rescrape_done = True
+                            time.sleep(5)
+                        else:
+                            print(f"[{time.strftime('%H:%M:%S')}] All extractors tried for this window; monitoring for delayed grading or next window...")
+                            time.sleep(POLL_SECONDS)
+                        continue
+
                 ok, msg = validate_payload(report)
             except Exception as exc:
+                msg_str = str(exc)
+                if msg_str.startswith("ALL_COOLDOWN:"):
+                    wait_s = min(60, max(20, int(msg_str.split(":")[1])))
+                    print(f"[{time.strftime('%H:%M:%S')}] All providers cooling down from rate limits; waiting {wait_s}s...")
+                    time.sleep(wait_s)
+                    continue
                 err_code = getattr(exc, "status_code", "")
-                print(f"All extractors failed ({type(exc).__name__} {err_code}). Retrying in 15s...")
-                time.sleep(15)
+                sleep_s = 65 if (err_code == 429 or type(exc).__name__ == "RateLimitError") else 15
+                print(f"All active extractors failed ({type(exc).__name__} {err_code}). Waiting {sleep_s}s...")
+                time.sleep(sleep_s)
                 continue
 
             if not ok:
-                print(f"Validation failed: {msg}. Retrying in 10s...")
-                time.sleep(10)
+                print(f"Validation failed ({msg}). Rotating to next extractor...")
+                if used_deterministic:
+                    skip_deterministic = True
+                elif active_provider:
+                    tried_providers.add(active_provider)
+                time.sleep(3)
                 continue
 
             payload_sig = json.dumps(report, sort_keys=True)
             if payload_sig in submitted_payloads:
                 if used_deterministic:
-                    print("Deterministic payload already submitted without 1/1; switching to multimodal LLM fallback.")
+                    print("Deterministic payload already submitted without 1/1; rotating to Vision LLMs.")
                     skip_deterministic = True
-                else:
-                    print("Identical payload already submitted in this window; waiting 15s before re-checking.")
-                    time.sleep(15)
+                elif active_provider:
+                    print(f"Provider {active_provider} matched an already-submitted payload; rotating to next model.")
+                    tried_providers.add(active_provider)
+                time.sleep(2)
                 continue
 
-            permalink = push_to_public_repo(report)
-            submitted_payloads.add(payload_sig)
-            print(f"Published: {permalink}")
+            try:
+                permalink = push_to_public_repo(report)
+                print(f"Published: {permalink}")
+            except Exception as exc:
+                print(f"Git publish error ({type(exc).__name__}). Retrying in 10s...")
+                time.sleep(10)
+                continue
 
-            page.locator("input[type='url'], input[type='text']").last.fill(permalink)
-            page.get_by_role("button", name=re.compile("Submit and grade", re.I)).first.click()
+            try:
+                page.locator("input[type='url'], input[type='text']").last.fill(permalink, timeout=10000)
+                page.get_by_role("button", name=re.compile("Submit and grade", re.I)).first.click(timeout=10000)
+            except Exception as exc:
+                print(f"GA6 submit UI error ({type(exc).__name__}). Reloading GA6 and retrying in 10s...")
+                safe_goto(page, GA6_URL)
+                time.sleep(10)
+                continue
+
+            submitted_payloads.add(payload_sig)
 
             for _ in range(3):
                 page.wait_for_timeout(5000)
-                if "Best score: 1" in page.inner_text("body"):
+                if is_full_score(page.inner_text("body")):
                     print("SUCCESS: 1/1 achieved!")
                     sys.exit(0)
 
             if used_deterministic:
-                print("Deterministic submission did not score 1/1; switching to multimodal LLM fallback.")
+                print("Deterministic submission did not score 1/1; rotating to Vision LLMs (reusing cached scrape).")
                 skip_deterministic = True
+            elif active_provider:
+                print(f"Submission via {active_provider} did not score 1/1; rotating to next untried model (reusing cached scrape).")
+                tried_providers.add(active_provider)
 
-            time.sleep(10)
+            time.sleep(5)
 
         print("5-hour slice complete without solving. Signaling re-dispatch.")
         sys.exit(42)
