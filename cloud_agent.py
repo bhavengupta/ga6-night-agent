@@ -19,10 +19,12 @@ from openai import OpenAI
 from playwright.sync_api import sync_playwright
 
 try:
-    from PIL import Image, ImageOps
+    from PIL import Image, ImageDraw, ImageFilter, ImageOps
     import pytesseract
 except ImportError:
     Image = None
+    ImageDraw = None
+    ImageFilter = None
     ImageOps = None
     pytesseract = None
 
@@ -54,9 +56,9 @@ FORBIDDEN_PATTERNS = [
 ]
 INVALID_ASSIGNMENT_WORDS = {
     "", "exact-id", "<exact id string>", "<exact assignment id from page>",
-    "<exact assignment id>", "none", "null", "n/a", "na", "unknown",
-    "missing", "assignment", "assignment_id", "id", "error",
-    "no_chart_visible", "placeholder", "tds-2025-09-ga1",
+    "<exact assignment id>", "<exact 24-hex assignment id>", "none", "null",
+    "n/a", "na", "unknown", "missing", "assignment", "assignment_id", "id",
+    "error", "no_chart_visible", "placeholder", "tds-2025-09-ga1",
 }
 ERROR_PAGE_RE = re.compile(
     r"502 Bad Gateway|503 Service|504 Gateway|Internal Server Error|"
@@ -112,12 +114,19 @@ def sanitize_log_text(text: str, max_len: int = 180) -> str:
     return cleaned[:max_len]
 
 
-def save_debug_snapshot(diag: dict, png_bytes: bytes | None = None, note: str = ""):
-    """Save sanitized diagnostics + chart image to /tmp/ga6_debug for private Actions artifact inspection."""
+def save_debug_snapshot(
+    diag: dict,
+    png_bytes: bytes | None = None,
+    contact_sheet_png: bytes | None = None,
+    note: str = "",
+):
+    """Save sanitized diagnostics + chart image + upscaled contact sheet to /tmp/ga6_debug."""
     try:
         DEBUG_DIR.mkdir(parents=True, exist_ok=True)
         if png_bytes:
             (DEBUG_DIR / "last_chart.png").write_bytes(png_bytes)
+        if contact_sheet_png:
+            (DEBUG_DIR / "contact_sheet.png").write_bytes(contact_sheet_png)
         payload = {
             "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
             "note": sanitize_log_text(note, 300),
@@ -139,7 +148,7 @@ def notify_total_blackout(reason: str):
     body = (
         f"All configured cloud LLM keys are rate-limited or failing during an open GA6 chart window.\n\n"
         f"- Reason: `{sanitize_log_text(reason, 220)}`\n"
-        f"- Local Zero-API survival mode (deep DOM/canvas + offline OCR + SVG math) was attempted automatically.\n"
+        f"- Local Zero-API survival mode (deep DOM/canvas + per-tile offline OCR + SVG math) was attempted automatically.\n"
         f"- Live run logs (and private debug artifact if saved): {run_url}\n"
     )
     try:
@@ -288,6 +297,9 @@ def check_date_continuity(values: dict) -> tuple[bool, str]:
 def _suspicious_values_reason(values: dict[str, int]) -> str | None:
     if len(values) < 4:
         return None
+    round_5000 = sum(1 for v in values.values() if v % 5000 == 0)
+    if round_5000 / len(values) >= 0.8:
+        return f"{round_5000}/{len(values)} values are exact multiples of 5000 (likely read bucket plot instead of tooltip digit images)"
     round_1000 = sum(1 for v in values.values() if v % 1000 == 0)
     if round_1000 / len(values) >= 0.8:
         return f"{round_1000}/{len(values)} values are exact multiples of 1000"
@@ -328,15 +340,331 @@ def _parse_pure_dollar_or_int(text: str) -> int | None:
 
 
 def _extract_assignment_from_text(text: str) -> str | None:
+    """Strongly prefer 24-character hex assignment IDs before generic text patterns."""
     if not text:
         return None
-    m = re.search(r"Assignment(?:\s*ID)?\s*[:#=\-]\s*([A-Za-z0-9][A-Za-z0-9_\-]{3,})", text, re.I)
-    if m and m.group(1).strip().lower() not in INVALID_ASSIGNMENT_WORDS:
-        return m.group(1).strip()
+    m_hex_lbl = re.search(r"Assignment(?:\s*ID)?\s*[:#=\-]\s*([0-9a-f]{24})\b", text, re.I)
+    if m_hex_lbl:
+        return m_hex_lbl.group(1).lower()
     m_hex = re.search(r"\b([0-9a-f]{24})\b", text)
     if m_hex:
         return m_hex.group(1)
+    m = re.search(r"Assignment(?:\s*ID)?\s*[:#=\-]\s*([A-Za-z0-9][A-Za-z0-9_\-]{3,})", text, re.I)
+    if m and m.group(1).strip().lower() not in INVALID_ASSIGNMENT_WORDS:
+        return m.group(1).strip()
     return None
+
+
+def _normalize_digit_tile(png_bytes: bytes):
+    """Turn any small 5x7 bitmap PNG (dark, light, or transparent) into a crisp 6x black-on-white image."""
+    if Image is None or ImageOps is None:
+        return None
+    im = Image.open(io.BytesIO(png_bytes))
+    if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
+        rgba = im.convert("RGBA")
+        pixels = list(rgba.getdata())
+        opaque_lums = [0.299 * r + 0.587 * g + 0.114 * b for r, g, b, a in pixels if a > 128]
+        bg_color = (0, 0, 0, 255) if (opaque_lums and (sum(opaque_lums) / len(opaque_lums)) > 128) else (255, 255, 255, 255)
+        canvas = Image.new("RGBA", rgba.size, bg_color)
+        canvas.alpha_composite(rgba)
+        gray = canvas.convert("L")
+    else:
+        gray = im.convert("L")
+
+    w, h = gray.size
+    border = []
+    for x in range(w):
+        border.append(gray.getpixel((x, 0)))
+        border.append(gray.getpixel((x, h - 1)))
+    for y in range(h):
+        border.append(gray.getpixel((0, y)))
+        border.append(gray.getpixel((w - 1, y)))
+    border.sort()
+    if border and border[len(border) // 2] < 128:
+        gray = ImageOps.invert(gray)
+
+    gray = ImageOps.autocontrast(gray)
+    inv_bbox = ImageOps.invert(gray).point(lambda p: 255 if p > 25 else 0).getbbox()
+    if inv_bbox:
+        gray = gray.crop(inv_bbox)
+
+    pad = max(4, min(10, gray.height // 2))
+    gray = ImageOps.expand(gray, border=pad, fill=255)
+    scale = 6 if gray.height <= 28 else (4 if gray.height <= 56 else (2 if gray.height <= 110 else 1))
+    if scale > 1:
+        gray = gray.resize((gray.width * scale, gray.height * scale), Image.Resampling.NEAREST)
+    return gray
+
+
+def build_digit_contact_sheet(digit_tiles: dict[str, bytes]) -> bytes | None:
+    """Stitch all captured tooltip digit PNGs into one crisp, labeled, lossless PNG contact sheet."""
+    if not digit_tiles or Image is None or ImageDraw is None:
+        return None
+    ordered = sorted(
+        digit_tiles.items(),
+        key=lambda kv: (int(kv[0][1:]) if kv[0].startswith("D") and kv[0][1:].isdigit() else 9999, kv[0]),
+    )
+    norm_tiles = []
+    for k, raw in ordered:
+        try:
+            tile = _normalize_digit_tile(raw)
+            if tile is not None:
+                norm_tiles.append((k, tile))
+        except Exception:
+            continue
+    if not norm_tiles:
+        return None
+
+    label_w = 112
+    row_pad = 14
+    max_tw = max(t.width for _, t in norm_tiles)
+    row_h = max(max(t.height for _, t in norm_tiles) + row_pad * 2, 72)
+    sheet_w = label_w + max_tw + 32
+    sheet_h = row_h * len(norm_tiles) + 20
+    sheet = Image.new("RGB", (sheet_w, sheet_h), (255, 255, 255))
+    draw = ImageDraw.Draw(sheet)
+
+    for idx, (label, tile) in enumerate(norm_tiles):
+        y0 = 10 + idx * row_h
+        if idx > 0:
+            draw.line([(8, y0), (sheet_w - 8, y0)], fill=(210, 210, 210), width=1)
+        lbl_im = Image.new("L", (48, 16), 255)
+        ImageDraw.Draw(lbl_im).text((2, 2), f"{label}:", fill=0)
+        lbl_im = lbl_im.resize((96, 32), Image.Resampling.NEAREST).convert("RGB")
+        sheet.paste(lbl_im, (10, y0 + (row_h - 32) // 2))
+        sheet.paste(tile.convert("RGB"), (label_w, y0 + (row_h - tile.height) // 2))
+
+    buf = io.BytesIO()
+    sheet.save(buf, format="PNG", optimize=True)
+    return buf.getvalue()
+
+
+def _data_uri_to_bytes(data_uri: str) -> bytes | None:
+    if not data_uri or not data_uri.startswith("data:image/"):
+        return None
+    parts = data_uri.split(",", 1)
+    if len(parts) != 2:
+        return None
+    try:
+        return base64.b64decode(parts[1])
+    except Exception:
+        return None
+
+
+def _capture_date_digit_tiles(chart_page) -> tuple[dict[str, bytes], list[str]]:
+    """
+    Click every date button (D01..Dnn) to reveal tooltip 5x7 bitmap digit PNGs (or text tooltips),
+    using click-frequency filtering so pre-selected D01 is never missed and static logos are ignored.
+    """
+    tiles: dict[str, bytes] = {}
+    click_tooltips: set[str] = set()
+
+    def fetch_img_bytes(data_uri: str | None, src_url: str | None) -> bytes | None:
+        raw = _data_uri_to_bytes(data_uri or "")
+        if raw:
+            return raw
+        if src_url and src_url.startswith("data:image/"):
+            return _data_uri_to_bytes(src_url)
+        if src_url and src_url.startswith("http"):
+            try:
+                resp = chart_page.request.get(src_url, timeout=5000)
+                if resp.ok:
+                    return resp.body()
+            except Exception:
+                pass
+        return None
+
+    SNAPSHOT_SMALL_MEDIA_JS = r"""() => {
+        const imgs = [];
+        const canvases = [];
+        const imgToData = (img) => {
+            try {
+                const w = img.naturalWidth || img.width;
+                const h = img.naturalHeight || img.height;
+                if (!w || !h) return "";
+                const c = document.createElement("canvas");
+                c.width = w; c.height = h;
+                c.getContext("2d").drawImage(img, 0, 0);
+                return c.toDataURL("image/png");
+            } catch (e) { return ""; }
+        };
+        document.querySelectorAll("img").forEach((img, idx) => {
+            const w = img.naturalWidth || img.width || 0;
+            const h = img.naturalHeight || img.height || 0;
+            const r = img.getBoundingClientRect();
+            const vis = r.width > 0 && r.height > 0 && getComputedStyle(img).visibility !== "hidden";
+            if (w >= 8 && w <= 520 && h >= 5 && h <= 180) {
+                const src = img.currentSrc || img.getAttribute("src") || "";
+                const inTip = Boolean(img.closest('[role="tooltip"], .tooltip, .popover, [class*="tooltip"], [class*="detail"], [class*="value"], [id*="tooltip"]'));
+                const parentTxt = (img.parentElement?.innerText || img.parentElement?.parentElement?.innerText || "").slice(0, 120);
+                const metaTxt = `${img.alt || ""} ${img.getAttribute("aria-label") || ""} ${img.dataset?.date || ""} ${parentTxt}`;
+                imgs.push({
+                    idx, w, h, vis, inTip, src, metaTxt,
+                    dataUri: src.startsWith("data:image/") ? src : (vis ? imgToData(img) : "")
+                });
+            }
+        });
+        document.querySelectorAll("canvas").forEach((c, idx) => {
+            const w = c.width || 0;
+            const h = c.height || 0;
+            const r = c.getBoundingClientRect();
+            const vis = r.width > 0 && r.height > 0;
+            if (vis && w >= 8 && w <= 420 && h >= 5 && h <= 120) {
+                let dataUri = "";
+                try { dataUri = c.toDataURL("image/png"); } catch (e) {}
+                const inTip = Boolean(c.closest('[role="tooltip"], .tooltip, .popover, [class*="tooltip"], [class*="detail"]'));
+                canvases.push({ idx, w, h, inTip, dataUri });
+            }
+        });
+        const bodyLines = (document.body?.innerText || "").split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+        return { imgs, canvases, bodyLines };
+    }"""
+
+    for frame in chart_page.frames:
+        try:
+            date_targets = frame.evaluate(r"""() => {
+                const found = new Map();
+                const isDate = (s) => /^D\d{1,3}$/i.test((s || "").trim());
+                const priority = Array.from(document.querySelectorAll('button, [role="button"], [data-date], [tabindex]'));
+                const fallback = Array.from(document.querySelectorAll('a, li, span, div, text'));
+                const register = (el, key) => {
+                    const k = key.trim().toUpperCase();
+                    if (found.has(k)) return;
+                    const r = el.getBoundingClientRect();
+                    if (r.width <= 0 || r.height <= 0) return;
+                    el.setAttribute("data-ga6-date-btn", k);
+                    found.set(k, { key: k, x: r.left + r.width / 2, y: r.top + r.height / 2 });
+                };
+                for (const el of priority) {
+                    const dd = el.getAttribute("data-date") || el.getAttribute("aria-label") || "";
+                    const txt = (el.innerText || el.textContent || "").trim();
+                    if (isDate(dd)) register(el, dd);
+                    else if (isDate(txt)) register(el, txt);
+                }
+                if (found.size < 2) {
+                    for (const el of fallback) {
+                        if (el.children.length > 1) continue;
+                        const txt = (el.innerText || el.textContent || "").trim();
+                        if (isDate(txt)) register(el, txt);
+                    }
+                }
+                return Array.from(found.values()).sort((a, b) => parseInt(a.key.slice(1), 10) - parseInt(b.key.slice(1), 10));
+            }""")
+        except Exception:
+            continue
+
+        if not date_targets:
+            continue
+
+        try:
+            baseline = frame.evaluate(SNAPSHOT_SMALL_MEDIA_JS)
+        except Exception:
+            baseline = {"bodyLines": []}
+        base_lines = set(baseline.get("bodyLines") or [])
+
+        # Pass 1: click every date button and record all visible small <img> / <canvas> items per click
+        click_snapshots: list[tuple[str, list[dict]]] = []
+        for target in date_targets[:40]:
+            d_key = target["key"]
+            try:
+                loc = frame.locator(f'[data-ga6-date-btn="{d_key}"]').first
+                loc.scroll_into_view_if_needed(timeout=1500)
+                loc.click(timeout=2000, force=True)
+                chart_page.wait_for_timeout(180)
+            except Exception:
+                try:
+                    chart_page.mouse.click(target["x"], target["y"])
+                    chart_page.wait_for_timeout(180)
+                except Exception:
+                    continue
+
+            try:
+                snap = frame.evaluate(SNAPSHOT_SMALL_MEDIA_JS)
+            except Exception:
+                continue
+
+            diff_lines = [ln for ln in (snap.get("bodyLines") or []) if ln not in base_lines]
+            if diff_lines:
+                click_tooltips.add(f"{d_key}: " + " | ".join(diff_lines[:6]))
+
+            items = []
+            for im in (snap.get("imgs") or []):
+                if not im.get("vis"):
+                    continue
+                sig = (im.get("dataUri") or im.get("src") or "")[:200]
+                if sig:
+                    items.append({
+                        "kind": "img", "sig": sig, "h": im["h"], "w": im["w"],
+                        "inTip": bool(im.get("inTip")),
+                        "dataUri": im.get("dataUri"), "src": im.get("src"),
+                    })
+            for c in (snap.get("canvases") or []):
+                sig = (c.get("dataUri") or "")[:200]
+                if sig:
+                    items.append({
+                        "kind": "canvas", "sig": sig, "h": c["h"], "w": c["w"],
+                        "inTip": bool(c.get("inTip")),
+                        "dataUri": c.get("dataUri"), "src": "",
+                    })
+            click_snapshots.append((d_key, items))
+
+        # Pass 2: filter out static logos/icons that appeared unchanged on EVERY single date click
+        sig_counts: dict[str, int] = {}
+        for _, items in click_snapshots:
+            for s in {it["sig"] for it in items}:
+                sig_counts[s] = sig_counts.get(s, 0) + 1
+
+        total_clicks = len(click_snapshots)
+        for d_key, items in click_snapshots:
+            dynamic = [
+                it for it in items
+                if not (total_clicks >= 3 and sig_counts.get(it["sig"], 0) == total_clicks)
+            ]
+            if not dynamic:
+                continue
+            # Prefer tooltip items, then <img> over <canvas>, then compact horizontal digit strips (h <= 80)
+            dynamic.sort(key=lambda it: (
+                0 if it["inTip"] else 1,
+                0 if it["kind"] == "img" else 1,
+                0 if it["h"] <= 80 else 1,
+                it["h"],
+            ))
+            best = dynamic[0]
+            raw = fetch_img_bytes(best.get("dataUri"), best.get("src"))
+            if raw:
+                tiles[d_key] = raw
+
+        if len(tiles) >= 2:
+            break
+
+    # Fallback: scan static/pre-rendered small <img> elements already in the DOM paired to D##
+    if len(tiles) < 2:
+        for frame in chart_page.frames:
+            try:
+                snap = frame.evaluate(SNAPSHOT_SMALL_MEDIA_JS)
+            except Exception:
+                continue
+            small_imgs = [im for im in (snap.get("imgs") or []) if im["h"] <= 90 and (im.get("dataUri") or im.get("src"))]
+            for im in small_imgs:
+                m_d = re.search(r"\b(D\d{1,3})\b", im.get("metaTxt") or "")
+                if m_d and m_d.group(1) not in tiles:
+                    raw = fetch_img_bytes(im.get("dataUri"), im.get("src"))
+                    if raw:
+                        tiles[m_d.group(1)] = raw
+
+            if len(tiles) < 2 and len(small_imgs) >= 4:
+                by_h: dict[int, list[dict]] = {}
+                for im in small_imgs:
+                    by_h.setdefault(im["h"], []).append(im)
+                biggest = max(by_h.values(), key=len)
+                if len(biggest) >= 4:
+                    for idx, im in enumerate(biggest, start=1):
+                        d_key = f"D{idx:02d}"
+                        raw = fetch_img_bytes(im.get("dataUri"), im.get("src"))
+                        if raw:
+                            tiles[d_key] = raw
+
+    return tiles, sorted(click_tooltips)
 
 
 def _walk_json(obj, values: dict, assignment_box: list):
@@ -608,21 +936,25 @@ def deterministic_extract(bundle: dict) -> dict | None:
         if asgn:
             assignment_box.append(asgn)
 
+    # Reject deterministic candidates that only read $5,000 bucketed plot data when tooltip digit PNGs exist
+    has_digit_tiles = len(bundle.get("digit_tiles") or {}) >= 2
+
     if assignment_box and len(values) >= 2:
         candidate = normalize_report({"assignment": assignment_box[0], "values": values})
         ok, ok_msg = validate_payload(candidate)
         continuous, gap_msg = check_date_continuity(candidate["values"])
-        if ok and continuous:
+        suspicious = _suspicious_values_reason(candidate["values"])
+        if ok and continuous and not (has_digit_tiles and suspicious):
             return candidate
         print(
             f"Deterministic partial match rejected (ok={ok}:{ok_msg}, continuous={continuous}:{gap_msg}, "
-            f"values={len(values)})."
+            f"suspicious={suspicious}, values={len(values)}, digit_tiles={len(bundle.get('digit_tiles') or {})})."
         )
     else:
         print(
             f"Deterministic miss (assignments={len(assignment_box)}, values={len(values)}, "
-            f"net={len(bundle.get('network', []))}, d3={len(js.get('d3Data', []))}, "
-            f"chartjs={len(js.get('chartjs', []))}, echarts={len(js.get('echarts', []))}, "
+            f"digit_tiles={len(bundle.get('digit_tiles') or {})}, net={len(bundle.get('network', []))}, "
+            f"d3={len(js.get('d3Data', []))}, chartjs={len(js.get('chartjs', []))}, echarts={len(js.get('echarts', []))}, "
             f"tooltips={len(bundle.get('tooltips', []))}, canvas={len(js.get('canvasText', []))}, "
             f"svg={len(js.get('svgLabels', []))})."
         )
@@ -630,8 +962,49 @@ def deterministic_extract(bundle: dict) -> dict | None:
 
 
 def local_ocr_extract(bundle: dict, png_bytes: bytes | None) -> dict | None:
-    """Zero-API offline CPU OCR using Tesseract + Pillow when all cloud LLMs fail."""
-    if not png_bytes or Image is None or pytesseract is None or not shutil.which("tesseract"):
+    """Zero-API offline CPU OCR: prefers per-tile OCR on 6x nearest-neighbor digit PNGs, then full screenshot."""
+    if Image is None or pytesseract is None or not shutil.which("tesseract"):
+        return None
+
+    assignment = _find_best_assignment(bundle)
+
+    # Path A: Per-tile OCR on captured tooltip 5x7 digit PNGs
+    digit_tiles = bundle.get("digit_tiles") or {}
+    if digit_tiles and assignment:
+        tile_values: dict[str, int] = {}
+        for d_key, raw_png in digit_tiles.items():
+            try:
+                tile = _normalize_digit_tile(raw_png)
+                if tile is None:
+                    continue
+                variants = [tile]
+                if ImageFilter is not None:
+                    variants.append(tile.filter(ImageFilter.GaussianBlur(radius=0.8)).point(lambda p: 0 if p < 170 else 255))
+                for var in variants:
+                    for psm in ("--psm 7", "--psm 8"):
+                        txt = pytesseract.image_to_string(
+                            var,
+                            config=f"{psm} -c tessedit_char_whitelist=0123456789$,",
+                        ).strip()
+                        num = _parse_int_amount(txt)
+                        if num is not None and num > 0:
+                            tile_values[d_key] = num
+                            break
+                    if d_key in tile_values:
+                        break
+            except Exception:
+                continue
+
+        if len(tile_values) >= 2:
+            candidate = normalize_report({"assignment": assignment, "values": tile_values})
+            ok, _ = validate_payload(candidate)
+            continuous, _ = check_date_continuity(candidate["values"])
+            if ok and continuous:
+                print(f"Emergency per-tile offline OCR extracted {len(candidate['values'])} contiguous dates (0 API calls).")
+                return candidate
+
+    # Path B: Whole-screenshot OCR fallback
+    if not png_bytes:
         return None
     try:
         img = Image.open(io.BytesIO(png_bytes)).convert("L")
@@ -657,7 +1030,7 @@ def local_ocr_extract(bundle: dict, png_bytes: bytes | None) -> dict | None:
         items.append({"text": txt, "cx": cx, "cy": cy})
 
     full_text = " ".join(words)
-    assignment = _find_best_assignment(bundle, extra_text=full_text)
+    assignment = assignment or _find_best_assignment(bundle, extra_text=full_text)
     if not assignment:
         return None
 
@@ -808,7 +1181,7 @@ FRAME_PROBE_JS = r"""() => {
         counts: {
             svgs: document.querySelectorAll("svg").length,
             canvases: document.querySelectorAll("canvas").length,
-            imgs: Array.from(document.querySelectorAll("img")).filter(i => (i.naturalWidth || i.width || 0) >= 120).length,
+            imgs: Array.from(document.querySelectorAll("img")).filter(i => (i.naturalWidth || i.width || 0) >= 8 && (i.naturalHeight || i.height || 0) >= 5).length,
             iframes: document.querySelectorAll("iframe").length,
         }
     };
@@ -1042,6 +1415,9 @@ def _strip_and_parse_json(raw_text: str) -> dict:
 
 
 def _has_structured_text_data(bundle: dict) -> bool:
+    """True only when exact numbers may exist in text/DOM (skip text-only LLMs when exact values are bitmap PNGs)."""
+    if len(bundle.get("digit_tiles") or {}) >= 2:
+        return False
     js = bundle.get("js_dump", {})
     return bool(
         bundle.get("network")
@@ -1076,6 +1452,7 @@ def _build_compact_bundle(bundle: dict) -> dict:
         "svgLabels": js.get("svgLabels", [])[:120],
         "jsonScripts": js.get("jsonScripts", [])[:5],
         "network": bundle.get("network", [])[:6],
+        "capturedDigitTileDates": sorted((bundle.get("digit_tiles") or {}).keys()),
     }
     if not has_structured:
         compact["scripts"] = [s[:2000] for s in js.get("scripts", [])[:4]]
@@ -1223,6 +1600,7 @@ def soonest_provider_wait(skip_labels: set[str] | None = None, include_text_only
 def llm_extract_with_fallbacks(
     bundle: dict,
     screenshot_b64: str | None,
+    contact_sheet_b64: str | None = None,
     skip_labels: set[str] | None = None,
 ) -> tuple[dict, str] | tuple[None, None]:
     all_providers = _get_llm_providers()
@@ -1252,16 +1630,23 @@ def llm_extract_with_fallbacks(
 
     for prov in providers:
         compact_json = compact_raw[:prov.get("max_chars", 14000)]
+        sheet_note = (
+            "IMPORTANT: Image 1 is a crisp 6x upscaled contact sheet of the exact whole-dollar tooltip digit images "
+            "labeled by date code (e.g., D01:, D02:, ...). Read EVERY exact integer digit-by-digit from Image 1 "
+            "(do NOT round to $5,000 buckets!). Use Image 2 (full chart page, if attached) only to confirm the 24-character "
+            "hex assignment ID and verify each number matches its plotted bucket.\n"
+            if contact_sheet_b64 else ""
+        )
         prompt = (
-            "Extract the exact chart data from the structured dump AND the attached high-resolution chart image (if provided).\n"
-            'Return ONLY valid JSON: {"assignment": "<exact assignment ID>", "values": {"<date code>": <exact whole-dollar integer>}}\n'
+            "Extract the exact chart data from the attached image(s) and structured dump.\n"
+            f"{sheet_note}"
+            'Return ONLY valid JSON: {"assignment": "<exact 24-hex assignment ID>", "values": {"<date code>": <exact whole-dollar integer>}}\n'
             "Rules:\n"
             "1. Every date value must be an exact whole-dollar integer (no decimals, no commas, no $).\n"
-            "2. Read exact numbers from structured data, tooltips, or printed value labels first; if no value labels are printed, carefully calibrate the Y-axis gridlines and read each bar top / line vertex precisely.\n"
-            "3. Include EVERY single date code (e.g., D01..Dnn) shown on the chart without skipping any.\n"
-            "4. Copy the exact assignment ID shown on the chart page or in q2CardText.\n"
-            "5. Never include emails, URLs, or tokens.\n"
-            '6. CRITICAL: If NO chart is visible (e.g., blank page, loading spinner, error page, or login screen), return ONLY {"error": "NO_CHART_VISIBLE"} — NEVER invent or guess numbers.\n\n'
+            "2. Include EVERY single date code shown (do not skip any date).\n"
+            "3. Copy the exact assignment ID shown on the chart page or in q2CardText (typically a 24-character hex string).\n"
+            "4. Never include emails, URLs, or tokens.\n"
+            '5. CRITICAL: If NO chart or NO readable numbers are visible (e.g., blank page, loading spinner, error page, or login screen), return ONLY {"error": "NO_CHART_VISIBLE"} — NEVER invent or guess numbers.\n\n'
             f"Structured page data:\n{compact_json}"
         )
 
@@ -1272,15 +1657,32 @@ def llm_extract_with_fallbacks(
             max_retries=0,
             default_headers=prov.get("headers") or {},
         )
-        if prov["vision"] and screenshot_b64:
-            attempts = [(True, True, prov["extra"]), (True, False, {})]
+        if prov["vision"] and contact_sheet_b64:
+            attempts = [
+                ("both", True, prov["extra"]),
+                ("sheet_only", False, {}),
+            ]
+        elif prov["vision"] and screenshot_b64:
+            attempts = [("full_only", True, prov["extra"]), ("full_only", False, {})]
             if has_text_data:
-                attempts.append((False, False, {}))
+                attempts.append(("text_only", False, {}))
         else:
-            attempts = [(False, True, prov["extra"]), (False, False, {})]
+            attempts = [("text_only", True, prov["extra"]), ("text_only", False, {})]
 
-        for use_vision, use_json_mode, extra_kwargs in attempts:
-            if use_vision:
+        for img_mode, use_json_mode, extra_kwargs in attempts:
+            if img_mode == "both":
+                content = [
+                    {"type": "text", "text": prompt},
+                    {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{contact_sheet_b64}"}},
+                ]
+                if screenshot_b64:
+                    content.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{screenshot_b64}"}})
+            elif img_mode == "sheet_only":
+                content = [
+                    {"type": "text", "text": prompt},
+                    {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{contact_sheet_b64}"}},
+                ]
+            elif img_mode == "full_only":
                 content = [
                     {"type": "text", "text": prompt},
                     {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{screenshot_b64}"}},
@@ -1301,7 +1703,6 @@ def llm_extract_with_fallbacks(
                 raw = resp.choices[0].message.content or ""
                 parsed = _strip_and_parse_json(raw)
 
-                # If model read values from an image-only chart but missed assignment ID, backfill from Q2 card / URL
                 if (
                     isinstance(parsed, dict)
                     and not parsed.get("error")
@@ -1313,7 +1714,7 @@ def llm_extract_with_fallbacks(
                 ok, msg = validate_payload(parsed)
                 if not ok:
                     print(f"Provider {prov['label']} failed validation ({msg}), trying next...")
-                    if use_vision and ("NO_CHART_VISIBLE" in msg or "Invalid assignment" in msg or "All values are zero" in msg):
+                    if img_mode != "text_only" and ("NO_CHART_VISIBLE" in msg or "Invalid assignment" in msg or "All values are zero" in msg):
                         no_chart_votes += 1
                     last_err = ValueError(msg)
                     break
@@ -1322,7 +1723,7 @@ def llm_extract_with_fallbacks(
                 continuous, gap_msg = check_date_continuity(report["values"])
                 suspicious_msg = _suspicious_values_reason(report["values"])
                 if continuous and not suspicious_msg:
-                    print(f"Extracted via {prov['label']} ({len(report['values'])} contiguous dates).")
+                    print(f"Extracted via {prov['label']} ({len(report['values'])} contiguous dates, mode={img_mode}).")
                     return report, prov["label"]
 
                 reason = gap_msg if not continuous else suspicious_msg
@@ -1381,8 +1782,8 @@ def push_to_public_repo(report: dict) -> str:
         "extract.txt": (
             "Headless Playwright + Zero-API deterministic/OCR/geometry + multimodal LLM cloud agent (GitHub Actions):\n"
             "1. Polled GA6 Question 2 every 25s using authenticated browser storage state.\n"
-            "2. Intercepted network payloads, HTML5 canvas fillText calls, D3/ECharts/Chart.js/Plotly/Highcharts/SVG DOM, hover tooltips, and high-DPI chart screenshots.\n"
-            "3. Extracted and schema-validated whole-dollar integers per date code with cross-provider fallback, offline OCR, and SVG axis-scale survival layers, then pushed an atomic commit.\n"
+            "2. Clicked every date control to capture tooltip 5x7 bitmap digit PNGs, stitched them into a 6x nearest-neighbor lossless contact sheet, and intercepted network/DOM/canvas/SVG data.\n"
+            "3. Extracted and schema-validated whole-dollar integers per date code with cross-provider fallback, per-tile offline OCR, and SVG axis-scale survival layers, then pushed an atomic commit.\n"
         ),
     }
 
@@ -1422,10 +1823,10 @@ def _wait_for_chart_ready(chart_page, max_wait_ms: int = 15000) -> bool:
                         return r.width > 80 && r.height > 60;
                     });
                     const hasImg = Array.from(document.querySelectorAll("img")).some(i => {
-                        return i.complete && (i.naturalWidth || i.width || 0) >= 120;
+                        return i.complete && (i.naturalWidth || i.width || 0) >= 8 && (i.naturalHeight || i.height || 0) >= 5;
                     });
                     const txt = document.body ? document.body.innerText : "";
-                    const hasTextCue = /Assignment|\bD0?1\b/i.test(txt);
+                    const hasTextCue = /Assignment|\bD0?1\b|\b[0-9a-f]{24}\b/i.test(txt);
                     return hasSvg || hasCanvas || hasImg || hasTextCue;
                 }""")
                 if ready:
@@ -1442,7 +1843,7 @@ def scrape_chart(
     q2_card_text: str = "",
     settle_ms: int = 2500,
     click_locator=None,
-) -> tuple[dict, str, bytes, dict]:
+) -> tuple[dict, str, bytes, bytes | None, str | None, dict]:
     network_payloads = []
     net_meta = []
     http_status = None
@@ -1470,7 +1871,6 @@ def scrape_chart(
     context.on("response", on_response)
 
     try:
-        # Only click directly if target="_blank" so the main GA6 tab is never navigated away
         if click_locator is not None:
             try:
                 target_attr = (click_locator.get_attribute("target", timeout=2000) or "").strip().lower()
@@ -1493,13 +1893,22 @@ def scrape_chart(
         png_bytes = chart_page.screenshot(type="png", full_page=True)
         jpg_bytes = chart_page.screenshot(type="jpeg", quality=92, full_page=True)
         screenshot_b64 = base64.b64encode(jpg_bytes).decode("ascii")
-        tooltips = hover_sweep_chart(chart_page)
+
+        # Click every date button (D01..Dnn) to reveal & capture tooltip 5x7 bitmap digit PNGs + text tooltips
+        digit_tiles, click_tooltips = _capture_date_digit_tiles(chart_page)
+        contact_sheet_png = build_digit_contact_sheet(digit_tiles)
+        contact_sheet_b64 = base64.b64encode(contact_sheet_png).decode("ascii") if contact_sheet_png else None
+
+        # Only run full mouse hover sweep if date-button clicking didn't already capture digit tiles
+        hover_tooltips = [] if len(digit_tiles) >= 4 else hover_sweep_chart(chart_page)
+        all_tooltips = sorted(set(click_tooltips + hover_tooltips))
+
         js_dump = probe_chart_js(chart_page)
         counts = js_dump.get("counts") or {}
         body_text = (js_dump.get("bodyText") or "").strip()
         login_redirect = "accounts.google.com" in (chart_page.url or "")
         body_len = len(body_text)
-        has_visual = (counts.get("svgs", 0) + counts.get("canvases", 0) + counts.get("imgs", 0) + counts.get("iframes", 0)) > 0
+        has_visual = (counts.get("svgs", 0) + counts.get("canvases", 0) + counts.get("imgs", 0) + counts.get("iframes", 0) + len(digit_tiles)) > 0
         has_text_cue = bool(re.search(r"Assignment|\bD0?1\b|\b[0-9a-f]{24}\b", body_text, re.I))
         looks_like_error_page = bool(ERROR_PAGE_RE.search(body_text)) and not has_visual
         valid = (
@@ -1516,18 +1925,20 @@ def scrape_chart(
             "looks_like_error_page": looks_like_error_page,
             "body_len": body_len,
             "counts": counts,
+            "digit_tiles": sorted(digit_tiles.keys()),
             "net_meta": net_meta[:6],
             "body_preview": sanitize_log_text(body_text, max_len=140),
         }
         print(
             f"Scrape diagnostic: valid={valid}, http={http_status}, login_redirect={login_redirect}, "
-            f"err_page={looks_like_error_page}, body_len={body_len}, svgs={counts.get('svgs', 0)}, "
-            f"canvases={counts.get('canvases', 0)}, imgs={counts.get('imgs', 0)}, iframes={counts.get('iframes', 0)}, "
-            f"frames={counts.get('frames', 1)}, net={len(network_payloads)}, net_meta={net_meta[:5]}"
+            f"err_page={looks_like_error_page}, body_len={body_len}, digit_tiles={len(digit_tiles)}, "
+            f"svgs={counts.get('svgs', 0)}, canvases={counts.get('canvases', 0)}, imgs={counts.get('imgs', 0)}, "
+            f"iframes={counts.get('iframes', 0)}, frames={counts.get('frames', 1)}, "
+            f"net={len(network_payloads)}, net_meta={net_meta[:5]}"
         )
         if not valid:
             print(f"Invalid page preview: {diag['body_preview']!r}")
-            save_debug_snapshot(diag, png_bytes, note="Invalid/empty chart scrape")
+            save_debug_snapshot(diag, png_bytes, contact_sheet_png, note="Invalid/empty chart scrape")
 
         url_hint = ""
         m_url_asgn = re.search(r"(?:assignment(?:_id|Id)?|id)=([A-Za-z0-9_\-]{4,64})", chart_url, re.I)
@@ -1537,11 +1948,12 @@ def scrape_chart(
         bundle = {
             "network": network_payloads,
             "js_dump": js_dump,
-            "tooltips": tooltips,
+            "tooltips": all_tooltips,
+            "digit_tiles": digit_tiles,
             "q2_card_text": q2_card_text,
             "url_hint": url_hint,
         }
-        return bundle, screenshot_b64, png_bytes, diag
+        return bundle, screenshot_b64, png_bytes, contact_sheet_png, contact_sheet_b64, diag
     finally:
         try:
             context.remove_listener("response", on_response)
@@ -1575,12 +1987,14 @@ def main():
     state_path = restore_session()
     ocr_ready = bool(Image is not None and pytesseract is not None and shutil.which("tesseract"))
     print("Configured LLM providers:", [p["label"] for p in _get_llm_providers()])
-    print(f"Zero-API Survival Layers: canvas-hook=ON, script/csv/svg-parser=ON, offline-ocr={'ON' if ocr_ready else 'OFF'}, svg-math=ON")
+    print(f"Zero-API Survival Layers: date-btn-digit-tiles=ON, canvas-hook=ON, script/csv/svg-parser=ON, offline-ocr={'ON' if ocr_ready else 'OFF'}, svg-math=ON")
 
     cached_url: str | None = None
     cached_bundle: dict | None = None
     cached_screenshot_b64: str | None = None
     cached_png_bytes: bytes | None = None
+    cached_contact_sheet_png: bytes | None = None
+    cached_contact_sheet_b64: str | None = None
     cached_diag: dict = {}
     skip_deterministic = False
     tried_providers: set[str] = set()
@@ -1591,12 +2005,15 @@ def main():
     blackout_alert_sent = False
 
     def reset_window_state():
-        nonlocal cached_url, cached_bundle, cached_screenshot_b64, cached_png_bytes, cached_diag
+        nonlocal cached_url, cached_bundle, cached_screenshot_b64, cached_png_bytes
+        nonlocal cached_contact_sheet_png, cached_contact_sheet_b64, cached_diag
         nonlocal skip_deterministic, rescrape_count, prefer_click_open, blackout_alert_sent
         cached_url = None
         cached_bundle = None
         cached_screenshot_b64 = None
         cached_png_bytes = None
+        cached_contact_sheet_png = None
+        cached_contact_sheet_b64 = None
         cached_diag = {}
         skip_deterministic = False
         tried_providers.clear()
@@ -1607,11 +2024,14 @@ def main():
         blackout_alert_sent = False
 
     def invalidate_scrape(toggle_click: bool = True):
-        nonlocal cached_bundle, cached_screenshot_b64, cached_png_bytes, cached_diag
+        nonlocal cached_bundle, cached_screenshot_b64, cached_png_bytes
+        nonlocal cached_contact_sheet_png, cached_contact_sheet_b64, cached_diag
         nonlocal skip_deterministic, prefer_click_open
         cached_bundle = None
         cached_screenshot_b64 = None
         cached_png_bytes = None
+        cached_contact_sheet_png = None
+        cached_contact_sheet_b64 = None
         cached_diag = {}
         skip_deterministic = False
         tried_providers.clear()
@@ -1698,7 +2118,7 @@ def main():
             if cached_bundle is None:
                 try:
                     settle = 3500 if rescrape_count > 0 else 2500
-                    bundle, b64, png, diag = scrape_chart(
+                    bundle, b64, png, sheet_png, sheet_b64, diag = scrape_chart(
                         context,
                         chart_url,
                         q2_card_text=q2_text,
@@ -1710,9 +2130,17 @@ def main():
                         prefer_click_open = not prefer_click_open
                         time.sleep(12)
                         continue
-                    cached_bundle, cached_screenshot_b64, cached_png_bytes, cached_diag = bundle, b64, png, diag
-                    save_debug_snapshot(cached_diag, cached_png_bytes, note="Cached valid chart scrape")
-                    print(f"[{time.strftime('%H:%M:%S')}] Chart scraped and cached for this window.")
+                    cached_bundle = bundle
+                    cached_screenshot_b64 = b64
+                    cached_png_bytes = png
+                    cached_contact_sheet_png = sheet_png
+                    cached_contact_sheet_b64 = sheet_b64
+                    cached_diag = diag
+                    save_debug_snapshot(cached_diag, cached_png_bytes, cached_contact_sheet_png, note="Cached valid chart scrape")
+                    print(
+                        f"[{time.strftime('%H:%M:%S')}] Chart scraped and cached for this window "
+                        f"(digit_tiles={len(bundle.get('digit_tiles') or {})}, contact_sheet={'YES' if sheet_b64 else 'NO'})."
+                    )
                 except Exception as exc:
                     print(f"Chart page scrape error ({type(exc).__name__}). Retrying in 10s...")
                     time.sleep(10)
@@ -1735,6 +2163,7 @@ def main():
                     report, active_provider = llm_extract_with_fallbacks(
                         cached_bundle,
                         cached_screenshot_b64,
+                        contact_sheet_b64=cached_contact_sheet_b64,
                         skip_labels=tried_providers,
                     )
                     if report is None:
@@ -1757,7 +2186,7 @@ def main():
                 msg_str = str(exc)
                 if msg_str.startswith("SCRAPE_INVALID:"):
                     rescrape_count += 1
-                    save_debug_snapshot(cached_diag, cached_png_bytes, note=msg_str)
+                    save_debug_snapshot(cached_diag, cached_png_bytes, cached_contact_sheet_png, note=msg_str)
                     print(f"[{time.strftime('%H:%M:%S')}] {msg_str} — discarding bad cache and re-scraping (attempt #{rescrape_count})...")
                     invalidate_scrape(toggle_click=True)
                     safe_goto(page, GA6_URL)
@@ -1773,7 +2202,7 @@ def main():
                     active_provider = em_method
                     used_emergency = True
                 else:
-                    save_debug_snapshot(cached_diag, cached_png_bytes, note=f"Blackout: {msg_str}")
+                    save_debug_snapshot(cached_diag, cached_png_bytes, cached_contact_sheet_png, note=f"Blackout: {msg_str}")
                     if not blackout_alert_sent:
                         notify_total_blackout(msg_str)
                         blackout_alert_sent = True
@@ -1851,7 +2280,7 @@ def main():
                     sys.exit(0)
 
             print(f"Q2 grader feedback: {summarize_q2_status(latest_q2_text)}")
-            save_debug_snapshot(cached_diag, cached_png_bytes, note=f"Non-1/1 via {active_provider}: {summarize_q2_status(latest_q2_text)}")
+            save_debug_snapshot(cached_diag, cached_png_bytes, cached_contact_sheet_png, note=f"Non-1/1 via {active_provider}: {summarize_q2_status(latest_q2_text)}")
 
             if used_deterministic:
                 print("Deterministic submission did not score 1/1; rotating to Vision LLMs (reusing cached scrape).")
