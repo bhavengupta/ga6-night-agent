@@ -50,8 +50,14 @@ FORBIDDEN_PATTERNS = [
     r"AIza[0-9A-Za-z_\-]{20,}",
     r"gsk_[A-Za-z0-9_]+",
 ]
+INVALID_ASSIGNMENT_WORDS = {
+    "", "exact-id", "<exact id string>", "<exact assignment id from page>",
+    "<exact assignment id>", "none", "null", "n/a", "na", "unknown",
+    "missing", "assignment", "assignment_id", "id", "error",
+    "no_chart_visible", "placeholder",
+}
 
-# Per-provider cooldown timestamps so 429 models back off instead of getting hammered
+# Per-provider cooldown timestamps so 429/503 models back off instead of getting hammered
 PROVIDER_COOLDOWN_UNTIL: dict[str, float] = {}
 
 CANVAS_HOOK_JS = r"""
@@ -128,15 +134,20 @@ def restore_session() -> str:
     return str(path)
 
 
-def safe_goto(page, url: str, timeout_ms: int = 25000):
+def safe_goto(page, url: str, timeout_ms: int = 25000, referer: str | None = None) -> int | None:
     """Navigate with networkidle, falling back cleanly if background polling keeps the network busy."""
+    goto_kwargs: dict = {"timeout": timeout_ms}
+    if referer:
+        goto_kwargs["referer"] = referer
+    resp = None
     try:
-        page.goto(url, wait_until="networkidle", timeout=timeout_ms)
+        resp = page.goto(url, wait_until="networkidle", **goto_kwargs)
     except Exception:
         if page.url == "about:blank":
-            page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+            resp = page.goto(url, wait_until="domcontentloaded", **goto_kwargs)
         else:
             page.wait_for_load_state("domcontentloaded", timeout=timeout_ms)
+    return resp.status if resp is not None else None
 
 
 def is_full_score(body_text: str) -> bool:
@@ -161,22 +172,28 @@ def _coerce_exact_int(val):
 def validate_payload(data: dict) -> tuple[bool, str]:
     if not isinstance(data, dict):
         return False, "Payload is not a JSON object"
+    if data.get("error"):
+        return False, f"Model reported error: {data.get('error')}"
     assignment = data.get("assignment")
     if (
         not isinstance(assignment, str)
         or len(assignment.strip()) < 3
-        or assignment.strip() in ("EXACT-ID", "<exact ID string>")
+        or assignment.strip().lower() in INVALID_ASSIGNMENT_WORDS
     ):
         return False, f"Invalid assignment: {assignment}"
     values = data.get("values")
     if not isinstance(values, dict) or len(values) < 2:
         return False, "Missing or insufficient values"
+    coerced_vals = []
     for k, v in values.items():
         if not re.fullmatch(r"D\d+", str(k)):
             return False, f"Bad date key: {k}"
         coerced = _coerce_exact_int(v)
         if not isinstance(coerced, int) or isinstance(coerced, bool):
             return False, f"Non-integer value for {k}: {v}"
+        coerced_vals.append(coerced)
+    if all(v == 0 for v in coerced_vals):
+        return False, "All values are zero (likely empty/hallucinated chart)"
     return True, "OK"
 
 
@@ -292,19 +309,16 @@ def _extract_from_inline_scripts(scripts: list[str], values: dict, assignment_bo
         if m_asgn:
             assignment_box.insert(0, m_asgn.group(1).strip())
 
-        # Direct object/map literals: "D01": 12345 or D01: 12345
         for d_key, raw_num in re.findall(r'(?<![#A-Za-z0-9_])["\']?(D\d{1,3})["\']?\s*:\s*\$?(-?\d[\d,]*(?:\.\d+)?)', sc):
             num = _parse_int_amount(raw_num)
             if num is not None:
                 values.setdefault(d_key, num)
 
-        # Tuple arrays: ["D01", 12345]
         for d_key, raw_num in re.findall(r'\[\s*["\'](D\d{1,3})["\']\s*,\s*(-?\d[\d,]*(?:\.\d+)?)\s*\]', sc):
             num = _parse_int_amount(raw_num)
             if num is not None:
                 values.setdefault(d_key, num)
 
-        # Paired parallel arrays: ["D01","D02",...] and [1234,5678,...] of identical length
         lbl_arrays = re.findall(r'\[(?:\s*["\']D\d{1,3}["\']\s*,){2,}\s*["\']D\d{1,3}["\']\s*\]', sc)
         num_arrays = re.findall(r'\[(?:\s*-?\d+(?:\.\d+)?\s*,){2,}\s*-?\d+(?:\.\d+)?\s*\]', sc)
         for la in lbl_arrays:
@@ -320,7 +334,6 @@ def _extract_from_inline_scripts(scripts: list[str], values: dict, assignment_bo
 
 
 def _pair_spatial_labels(items: list[dict], values: dict, x_tol: float = 28.0):
-    """Pair D## x-axis labels with numeric value labels in the same column, ignoring Y-axis ticks."""
     d_items = [it for it in items if re.fullmatch(r"D\d{1,3}", str(it.get("text", "")).strip())]
     n_items = []
     for it in items:
@@ -331,7 +344,6 @@ def _pair_spatial_labels(items: list[dict], values: dict, x_tol: float = 28.0):
     if len(d_items) < 2 or not n_items:
         return
 
-    # Identify and exclude vertical Y-axis tick column (leftmost cluster of >=3 aligned numbers)
     min_d_x = min(it["cx"] for it in d_items)
     y_axis_ids = set()
     for i, a in enumerate(n_items):
@@ -345,7 +357,6 @@ def _pair_spatial_labels(items: list[dict], values: dict, x_tol: float = 28.0):
     if not data_nums:
         return
 
-    # Pair each D## label with closest numeric label sharing its column
     d_xs = sorted(it["cx"] for it in d_items)
     step = statistics.median([d_xs[i + 1] - d_xs[i] for i in range(len(d_xs) - 1)]) if len(d_xs) >= 2 else 60.0
     tol = min(x_tol, max(12.0, step * 0.42))
@@ -368,7 +379,6 @@ def _pair_spatial_labels(items: list[dict], values: dict, x_tol: float = 28.0):
 def _extract_from_canvas_text(canvas_items: list[dict], values: dict, assignment_box: list):
     if not canvas_items:
         return
-    # 1. Inline matches in single fillText calls
     for it in canvas_items:
         txt = str(it.get("text") or "")
         if not assignment_box:
@@ -380,7 +390,6 @@ def _extract_from_canvas_text(canvas_items: list[dict], values: dict, assignment
             if num is not None:
                 values.setdefault(d_key, num)
 
-    # 2. Tooltip frame pairing: D## and $value drawn together in the same hover paint (<100ms & nearby)
     for i, it in enumerate(canvas_items):
         txt = str(it.get("text") or "").strip()
         m_d = re.fullmatch(r"(?:Date\s*[:#\-]?\s*)?(D\d{1,3})", txt, re.I)
@@ -404,7 +413,6 @@ def _extract_from_canvas_text(canvas_items: list[dict], values: dict, assignment
                     values[d_key] = num
                     break
 
-    # 3. Spatial column pairing on canvas labels
     spatial = [{"text": it.get("text", ""), "cx": float(it.get("x", 0)), "cy": float(it.get("y", 0))} for it in canvas_items]
     _pair_spatial_labels(spatial, values, x_tol=28.0)
 
@@ -413,7 +421,6 @@ def deterministic_extract(bundle: dict) -> dict | None:
     values: dict[str, int] = {}
     assignment_box: list[str] = []
 
-    # 1. Intercepted network JSON + CSV/plain text payloads
     for item in bundle.get("network", []):
         body = item.get("body", "")
         try:
@@ -430,7 +437,6 @@ def deterministic_extract(bundle: dict) -> dict | None:
 
     js = bundle.get("js_dump", {})
 
-    # 2. Inline JSON script tags, D3-bound SVG data, and ECharts options
     for raw_json in js.get("jsonScripts", []):
         try:
             _walk_json(json.loads(raw_json), values, assignment_box)
@@ -439,7 +445,6 @@ def deterministic_extract(bundle: dict) -> dict | None:
     _walk_json(js.get("d3Data", []), values, assignment_box)
     _walk_json(js.get("echarts", []), values, assignment_box)
 
-    # 3. Chart.js
     for ch in js.get("chartjs", []):
         labels = ch.get("labels") or []
         for ds in ch.get("datasets") or []:
@@ -449,7 +454,6 @@ def deterministic_extract(bundle: dict) -> dict | None:
                     if num is not None:
                         values[str(lbl).strip()] = num
 
-    # 4. Plotly
     for traces in js.get("plotly", []):
         for tr in traces if isinstance(traces, list) else []:
             for lbl, raw in zip(tr.get("x") or [], tr.get("y") or []):
@@ -458,7 +462,6 @@ def deterministic_extract(bundle: dict) -> dict | None:
                     if num is not None:
                         values[str(lbl).strip()] = num
 
-    # 5. Highcharts
     for series_list in js.get("highcharts", []):
         for s in series_list if isinstance(series_list, list) else []:
             for pt in s.get("data") or []:
@@ -468,7 +471,6 @@ def deterministic_extract(bundle: dict) -> dict | None:
                     if num is not None:
                         values[lbl] = num
 
-    # 6. HTML tables & data-* attributes
     for row in js.get("tables", []):
         if isinstance(row, list) and len(row) >= 2:
             d_key = next((c.strip() for c in row if re.fullmatch(r"D\d{1,3}", str(c).strip())), None)
@@ -490,10 +492,8 @@ def deterministic_extract(bundle: dict) -> dict | None:
                             values.setdefault(d_key, num)
                             break
 
-    # 7. Inline <script> blocks (JS data arrays / literals)
     _extract_from_inline_scripts(js.get("scripts", []), values, assignment_box)
 
-    # 8. DOM Tooltips & SVG labels
     text_sources = list(bundle.get("tooltips", []))
     text_sources.extend(
         f"{x.get('aria') or ''} {x.get('text') or ''}" for x in js.get("svgLabels", [])
@@ -504,14 +504,11 @@ def deterministic_extract(bundle: dict) -> dict | None:
             if num is not None:
                 values.setdefault(d_key, num)
 
-    # 9. Intercepted HTML5 Canvas fillText/strokeText labels & hover tooltips
     _extract_from_canvas_text(js.get("canvasText", []), values, assignment_box)
 
-    # 10. SVG <text> spatial column pairing
     svg_geom = js.get("svgGeom") or {}
     _pair_spatial_labels(svg_geom.get("texts", []), values, x_tol=28.0)
 
-    # 11. Assignment ID from visible page text
     if not assignment_box:
         asgn = _extract_assignment_from_text(js.get("bodyText", ""))
         if asgn:
@@ -600,7 +597,6 @@ def svg_geometry_extract(bundle: dict) -> dict | None:
     if not assignment:
         return None
 
-    # 1. X-axis D## labels along a shared horizontal baseline
     d_raw = [t for t in texts if re.fullmatch(r"D\d{1,3}", str(t.get("text", "")).strip())]
     if len(d_raw) < 2:
         return None
@@ -611,7 +607,6 @@ def svg_geometry_extract(bundle: dict) -> dict | None:
     d_labels.sort(key=lambda t: t["cx"])
     min_d_x = d_labels[0]["cx"]
 
-    # 2. Y-axis numeric tick labels clustered vertically on the left margin
     num_texts = []
     for t in texts:
         num = _parse_pure_dollar_or_int(t.get("text", ""))
@@ -621,7 +616,6 @@ def svg_geometry_extract(bundle: dict) -> dict | None:
     best_cluster = []
     for anchor in num_texts:
         cluster = [t for t in num_texts if abs((t["x"] + t["w"]) - (anchor["x"] + anchor["w"])) <= 25 or abs(t["cx"] - anchor["cx"]) <= 25]
-        # Deduplicate by similar cy
         dedup = []
         for item in sorted(cluster, key=lambda c: c["cy"]):
             if not dedup or abs(item["cy"] - dedup[-1]["cy"]) > 6:
@@ -632,7 +626,6 @@ def svg_geometry_extract(bundle: dict) -> dict | None:
     if len(best_cluster) < 3:
         return None
 
-    # 3. Fit linear regression: value = slope * cy + intercept (screen Y grows downward -> slope < 0)
     ys = [t["cy"] for t in best_cluster]
     vs = [float(t["num"]) for t in best_cluster]
     mean_y = sum(ys) / len(ys)
@@ -651,7 +644,6 @@ def svg_geometry_extract(bundle: dict) -> dict | None:
     if r2 < 0.99:
         return None
 
-    # 4. Match data points (circles -> bar tops -> path vertices) to X-axis columns
     d_xs = [t["cx"] for t in d_labels]
     step = statistics.median([d_xs[i + 1] - d_xs[i] for i in range(len(d_xs) - 1)]) if len(d_xs) >= 2 else 40.0
     tol = max(10.0, step * 0.42)
@@ -706,153 +698,184 @@ def emergency_local_extract(
     return None, None
 
 
-def probe_chart_js(page) -> dict:
-    return page.evaluate(r"""() => {
-        const dump = {
-            bodyText: document.body ? document.body.innerText.slice(0, 6000) : "",
-            jsonScripts: Array.from(document.querySelectorAll('script[type="application/json"]'))
-                .map(s => s.textContent).filter(Boolean).slice(0, 10),
-            scripts: Array.from(document.scripts)
-                .filter(s => s.type !== "application/json")
-                .map(s => s.textContent).filter(Boolean).slice(0, 10),
-            chartjs: [], plotly: [], highcharts: [], echarts: [], d3Data: [],
-            svgLabels: [], tables: [], dataAttrs: [],
-            canvasText: Array.isArray(window.__ga6CanvasText) ? window.__ga6CanvasText.slice(0, 1500) : [],
-            svgGeom: { texts: [], circles: [], bars: [], pathPoints: [] }
-        };
-        if (window.Chart && typeof window.Chart.getChart === "function") {
-            document.querySelectorAll("canvas").forEach(c => {
-                const inst = window.Chart.getChart(c);
-                if (inst && inst.data) dump.chartjs.push(inst.data);
-            });
+FRAME_PROBE_JS = r"""() => {
+    const dump = {
+        bodyText: document.body ? document.body.innerText.slice(0, 6000) : "",
+        jsonScripts: Array.from(document.querySelectorAll('script[type="application/json"]'))
+            .map(s => s.textContent).filter(Boolean).slice(0, 10),
+        scripts: Array.from(document.scripts)
+            .filter(s => s.type !== "application/json")
+            .map(s => s.textContent).filter(Boolean).slice(0, 10),
+        chartjs: [], plotly: [], highcharts: [], echarts: [], d3Data: [],
+        svgLabels: [], tables: [], dataAttrs: [],
+        canvasText: Array.isArray(window.__ga6CanvasText) ? window.__ga6CanvasText.slice(0, 1500) : [],
+        svgGeom: { texts: [], circles: [], bars: [], pathPoints: [] },
+        counts: {
+            svgs: document.querySelectorAll("svg").length,
+            canvases: document.querySelectorAll("canvas").length,
+            imgs: Array.from(document.querySelectorAll("img")).filter(i => (i.naturalWidth || i.width || 0) >= 120).length,
+            iframes: document.querySelectorAll("iframe").length,
         }
-        document.querySelectorAll(".js-plotly-plot").forEach(el => {
-            if (el.data) dump.plotly.push(el.data);
+    };
+    if (window.Chart && typeof window.Chart.getChart === "function") {
+        document.querySelectorAll("canvas").forEach(c => {
+            const inst = window.Chart.getChart(c);
+            if (inst && inst.data) dump.chartjs.push(inst.data);
         });
-        if (window.Highcharts && Array.isArray(window.Highcharts.charts)) {
-            window.Highcharts.charts.filter(Boolean).forEach(ch => {
-                dump.highcharts.push(ch.series.map(s => ({
-                    name: s.name,
-                    data: s.data.map(p => ({ name: p.name, x: p.x, y: p.y, category: p.category }))
-                })));
-            });
-        }
-        if (window.echarts && typeof window.echarts.getInstanceByDom === "function") {
-            document.querySelectorAll("div, canvas").forEach(el => {
-                try {
-                    const inst = window.echarts.getInstanceByDom(el);
-                    const opt = inst && inst.getOption();
-                    if (opt) dump.echarts.push({ xAxis: opt.xAxis, series: opt.series });
-                } catch (e) {}
-            });
-        }
-        const seenD3 = new Set();
-        document.querySelectorAll("svg circle, svg rect, svg path, svg g").forEach(el => {
-            if (dump.d3Data.length < 150 && el.__data__ !== undefined && el.__data__ !== null) {
-                try {
-                    const s = JSON.stringify(el.__data__);
-                    if (s && s.length < 2000 && !seenD3.has(s)) {
-                        seenD3.add(s);
-                        dump.d3Data.push(el.__data__);
-                    }
-                } catch (e) {}
-            }
+    }
+    document.querySelectorAll(".js-plotly-plot").forEach(el => {
+        if (el.data) dump.plotly.push(el.data);
+    });
+    if (window.Highcharts && Array.isArray(window.Highcharts.charts)) {
+        window.Highcharts.charts.filter(Boolean).forEach(ch => {
+            dump.highcharts.push(ch.series.map(s => ({
+                name: s.name,
+                data: s.data.map(p => ({ name: p.name, x: p.x, y: p.y, category: p.category }))
+            })));
         });
-        document.querySelectorAll("table tr").forEach(tr => {
-            if (dump.tables.length < 120) {
-                const cells = Array.from(tr.querySelectorAll("th, td")).map(c => (c.innerText || c.textContent || "").trim());
-                if (cells.length >= 2) dump.tables.push(cells);
-            }
+    }
+    if (window.echarts && typeof window.echarts.getInstanceByDom === "function") {
+        document.querySelectorAll("div, canvas").forEach(el => {
+            try {
+                const inst = window.echarts.getInstanceByDom(el);
+                const opt = inst && inst.getOption();
+                if (opt) dump.echarts.push({ xAxis: opt.xAxis, series: opt.series });
+            } catch (e) {}
         });
-        document.querySelectorAll("[data-date], [data-value], [data-label], [data-y], [data-x]").forEach(el => {
-            if (dump.dataAttrs.length < 120) {
-                const obj = {};
-                for (const attr of el.attributes) {
-                    if (attr.name.startsWith("data-")) obj[attr.name] = attr.value;
+    }
+    const seenD3 = new Set();
+    document.querySelectorAll("svg circle, svg rect, svg path, svg g").forEach(el => {
+        if (dump.d3Data.length < 150 && el.__data__ !== undefined && el.__data__ !== null) {
+            try {
+                const s = JSON.stringify(el.__data__);
+                if (s && s.length < 2000 && !seenD3.has(s)) {
+                    seenD3.add(s);
+                    dump.d3Data.push(el.__data__);
                 }
-                if (Object.keys(obj).length) dump.dataAttrs.push(obj);
+            } catch (e) {}
+        }
+    });
+    document.querySelectorAll("table tr").forEach(tr => {
+        if (dump.tables.length < 120) {
+            const cells = Array.from(tr.querySelectorAll("th, td")).map(c => (c.innerText || c.textContent || "").trim());
+            if (cells.length >= 2) dump.tables.push(cells);
+        }
+    });
+    document.querySelectorAll("[data-date], [data-value], [data-label], [data-y], [data-x]").forEach(el => {
+        if (dump.dataAttrs.length < 120) {
+            const obj = {};
+            for (const attr of el.attributes) {
+                if (attr.name.startsWith("data-")) obj[attr.name] = attr.value;
             }
-        });
-        document.querySelectorAll("svg [aria-label], svg title, svg [data-value], svg [data-date], svg text").forEach(el => {
-            const text = el.textContent?.trim();
-            const aria = el.getAttribute("aria-label");
-            if (text || aria) {
-                dump.svgLabels.push({ tag: el.tagName, text, aria });
-            }
-        });
+            if (Object.keys(obj).length) dump.dataAttrs.push(obj);
+        }
+    });
+    document.querySelectorAll("svg [aria-label], svg title, svg [data-value], svg [data-date], svg text").forEach(el => {
+        const text = el.textContent?.trim();
+        const aria = el.getAttribute("aria-label");
+        if (text || aria) {
+            dump.svgLabels.push({ tag: el.tagName, text, aria });
+        }
+    });
 
-        // SVG screen-coordinate geometry for column pairing & axis-scale math
-        const svgs = Array.from(document.querySelectorAll("svg"));
-        let mainSvg = null;
-        let maxArea = 0;
-        svgs.forEach(s => {
-            const r = s.getBoundingClientRect();
-            const area = r.width * r.height;
-            if (area > maxArea) { maxArea = area; mainSvg = s; }
+    const svgs = Array.from(document.querySelectorAll("svg"));
+    let mainSvg = null;
+    let maxArea = 0;
+    svgs.forEach(s => {
+        const r = s.getBoundingClientRect();
+        const area = r.width * r.height;
+        if (area > maxArea) { maxArea = area; mainSvg = s; }
+    });
+    if (mainSvg) {
+        const sr = mainSvg.getBoundingClientRect();
+        mainSvg.querySelectorAll("text").forEach(el => {
+            const text = el.textContent?.trim();
+            const r = el.getBoundingClientRect();
+            if (text && r.width > 0 && r.height > 0) {
+                dump.svgGeom.texts.push({
+                    text, x: r.left, y: r.top, w: r.width, h: r.height,
+                    cx: r.left + r.width / 2, cy: r.top + r.height / 2
+                });
+            }
         });
-        if (mainSvg) {
-            const sr = mainSvg.getBoundingClientRect();
-            mainSvg.querySelectorAll("text").forEach(el => {
-                const text = el.textContent?.trim();
-                const r = el.getBoundingClientRect();
-                if (text && r.width > 0 && r.height > 0) {
-                    dump.svgGeom.texts.push({
-                        text, x: r.left, y: r.top, w: r.width, h: r.height,
-                        cx: r.left + r.width / 2, cy: r.top + r.height / 2
-                    });
-                }
-            });
-            mainSvg.querySelectorAll("circle").forEach(el => {
-                const r = el.getBoundingClientRect();
-                if (r.width > 0 && r.width < 40 && r.height > 0 && r.height < 40) {
-                    dump.svgGeom.circles.push({ cx: r.left + r.width / 2, cy: r.top + r.height / 2 });
-                }
-            });
-            mainSvg.querySelectorAll("rect").forEach(el => {
-                const r = el.getBoundingClientRect();
-                if (r.width > 2 && r.width < sr.width * 0.4 && r.height > 1 && r.height < sr.height * 0.95) {
-                    dump.svgGeom.bars.push({ cx: r.left + r.width / 2, topY: r.top, h: r.height });
-                }
-            });
-            let bestPathPts = [];
-            mainSvg.querySelectorAll("path").forEach(el => {
-                try {
-                    const d = el.getAttribute("d") || "";
-                    const ctm = el.getScreenCTM();
-                    if (!d || !ctm) return;
-                    const tokens = d.match(/[MLHVmlhv]|-?\d*\.?\d+(?:e[-+]?\d+)?/g);
-                    if (!tokens || tokens.length < 6) return;
-                    const pts = [];
-                    let cmd = "", cx = 0, cy = 0, i = 0;
-                    const pt = mainSvg.createSVGPoint();
-                    while (i < tokens.length) {
-                        if (/^[A-Za-z]$/.test(tokens[i])) { cmd = tokens[i++]; continue; }
-                        if (cmd === "M" || cmd === "L") {
-                            cx = parseFloat(tokens[i++]); cy = parseFloat(tokens[i++]);
-                            if (cmd === "M") cmd = "L";
-                        } else if (cmd === "m" || cmd === "l") {
-                            cx += parseFloat(tokens[i++]); cy += parseFloat(tokens[i++]);
-                            if (cmd === "m") cmd = "l";
-                        } else if (cmd === "H") { cx = parseFloat(tokens[i++]); }
-                        else if (cmd === "h") { cx += parseFloat(tokens[i++]); }
-                        else if (cmd === "V") { cy = parseFloat(tokens[i++]); }
-                        else if (cmd === "v") { cy += parseFloat(tokens[i++]); }
-                        else { i++; continue; }
-                        if (Number.isFinite(cx) && Number.isFinite(cy)) {
-                            pt.x = cx; pt.y = cy;
-                            const sp = pt.matrixTransform(ctm);
-                            pts.push({ cx: sp.x, cy: sp.y });
-                        }
+        mainSvg.querySelectorAll("circle").forEach(el => {
+            const r = el.getBoundingClientRect();
+            if (r.width > 0 && r.width < 40 && r.height > 0 && r.height < 40) {
+                dump.svgGeom.circles.push({ cx: r.left + r.width / 2, cy: r.top + r.height / 2 });
+            }
+        });
+        mainSvg.querySelectorAll("rect").forEach(el => {
+            const r = el.getBoundingClientRect();
+            if (r.width > 2 && r.width < sr.width * 0.4 && r.height > 1 && r.height < sr.height * 0.95) {
+                dump.svgGeom.bars.push({ cx: r.left + r.width / 2, topY: r.top, h: r.height });
+            }
+        });
+        let bestPathPts = [];
+        mainSvg.querySelectorAll("path").forEach(el => {
+            try {
+                const d = el.getAttribute("d") || "";
+                const ctm = el.getScreenCTM();
+                if (!d || !ctm) return;
+                const tokens = d.match(/[MLHVmlhv]|-?\d*\.?\d+(?:e[-+]?\d+)?/g);
+                if (!tokens || tokens.length < 6) return;
+                const pts = [];
+                let cmd = "", cx = 0, cy = 0, i = 0;
+                const pt = mainSvg.createSVGPoint();
+                while (i < tokens.length) {
+                    if (/^[A-Za-z]$/.test(tokens[i])) { cmd = tokens[i++]; continue; }
+                    if (cmd === "M" || cmd === "L") {
+                        cx = parseFloat(tokens[i++]); cy = parseFloat(tokens[i++]);
+                        if (cmd === "M") cmd = "L";
+                    } else if (cmd === "m" || cmd === "l") {
+                        cx += parseFloat(tokens[i++]); cy += parseFloat(tokens[i++]);
+                        if (cmd === "m") cmd = "l";
+                    } else if (cmd === "H") { cx = parseFloat(tokens[i++]); }
+                    else if (cmd === "h") { cx += parseFloat(tokens[i++]); }
+                    else if (cmd === "V") { cy = parseFloat(tokens[i++]); }
+                    else if (cmd === "v") { cy += parseFloat(tokens[i++]); }
+                    else { i++; continue; }
+                    if (Number.isFinite(cx) && Number.isFinite(cy)) {
+                        pt.x = cx; pt.y = cy;
+                        const sp = pt.matrixTransform(ctm);
+                        pts.push({ cx: sp.x, cy: sp.y });
                     }
-                    if (pts.length > bestPathPts.length && pts.length <= 200) {
-                        bestPathPts = pts;
-                    }
-                } catch (e) {}
-            });
-            dump.svgGeom.pathPoints = bestPathPts;
-        }
-        return dump;
-    }""")
+                }
+                if (pts.length > bestPathPts.length && pts.length <= 200) {
+                    bestPathPts = pts;
+                }
+            } catch (e) {}
+        });
+        dump.svgGeom.pathPoints = bestPathPts;
+    }
+    return dump;
+}"""
+
+
+def probe_chart_js(page) -> dict:
+    merged = {
+        "bodyText": "",
+        "jsonScripts": [], "scripts": [], "chartjs": [], "plotly": [],
+        "highcharts": [], "echarts": [], "d3Data": [], "svgLabels": [],
+        "tables": [], "dataAttrs": [], "canvasText": [],
+        "svgGeom": {"texts": [], "circles": [], "bars": [], "pathPoints": []},
+        "counts": {"svgs": 0, "canvases": 0, "imgs": 0, "iframes": 0, "frames": len(page.frames)},
+    }
+    for frame in page.frames:
+        try:
+            d = frame.evaluate(FRAME_PROBE_JS)
+        except Exception:
+            continue
+        if d.get("bodyText"):
+            merged["bodyText"] = (merged["bodyText"] + "\n" + d["bodyText"]).strip()[:6500]
+        for key in ("jsonScripts", "scripts", "chartjs", "plotly", "highcharts", "echarts", "d3Data", "svgLabels", "tables", "dataAttrs", "canvasText"):
+            merged[key].extend(d.get(key) or [])
+        c = d.get("counts") or {}
+        for ck in ("svgs", "canvases", "imgs", "iframes"):
+            merged["counts"][ck] += int(c.get(ck) or 0)
+        geom = d.get("svgGeom") or {}
+        if len(geom.get("texts") or []) > len(merged["svgGeom"]["texts"]):
+            merged["svgGeom"] = geom
+    return merged
 
 
 def hover_sweep_chart(page) -> list[str]:
@@ -1047,7 +1070,13 @@ def _register_rate_limit_cooldown(label: str, exc: Exception) -> int:
     headers = getattr(getattr(exc, "response", None), "headers", None) or {}
     retry_after_raw = headers.get("retry-after") or headers.get("Retry-After")
 
-    if any(tok in msg for tok in ("perday", "per day", "daily", "limit: 0", "insufficient_quota", "exceeded your current quota", "budget", "billing", "credits")):
+    # Check per-minute TPM/RPM limits BEFORE billing/quota strings
+    is_per_minute = any(tok in msg for tok in ("per min", "tpm", "rpm", "tokens per min", "requests per min"))
+    is_daily_or_exhausted = (not is_per_minute) and any(
+        tok in msg for tok in ("perday", "per day", "daily", "limit: 0", "insufficient_quota", "exceeded your current quota", "no credits", "budget", "billing")
+    )
+
+    if is_daily_or_exhausted:
         cooldown = 1800
     else:
         cooldown = 65
@@ -1102,22 +1131,22 @@ def llm_extract_with_fallbacks(
     compact_raw = json.dumps(_build_compact_bundle(bundle))
     last_err = None
     best_fallback: tuple[dict, str] | None = None
+    no_chart_votes = 0
 
     for prov in providers:
         compact_json = compact_raw[:prov.get("max_chars", 14000)]
         prompt = (
             "Extract the exact chart data from the structured dump AND the attached chart image (if provided).\n"
-            'Return ONLY valid JSON matching this schema: {"assignment": "<exact ID string>", "values": {"D01": <integer>, "D02": <integer>}}\n'
+            'Return ONLY valid JSON: {"assignment": "<exact assignment ID>", "values": {"<date code>": <exact whole-dollar integer>}}\n'
             "Rules:\n"
             "1. Every date value must be an exact whole-dollar integer (no decimals, no commas, no $).\n"
-            "2. Do NOT copy placeholder text or invent/guess numbers—read exact values from the data, tooltips, or chart.\n"
-            "3. Include EVERY single date code shown on the chart (do not skip any date).\n"
-            "4. Copy the exact assignment ID shown on the page.\n"
-            "5. Never include emails, URLs, or tokens.\n\n"
+            "2. Include EVERY single date code (e.g., D01..Dnn) actually shown on the chart.\n"
+            "3. Copy the exact assignment ID shown on the page.\n"
+            "4. Never include emails, URLs, or tokens.\n"
+            '5. CRITICAL: If NO chart or NO assignment ID is visible (e.g. blank page, loading spinner, error page, or login screen), return ONLY {"error": "NO_CHART_VISIBLE"} — NEVER invent or guess numbers.\n\n'
             f"Structured page data:\n{compact_json}"
         )
 
-        # max_retries=0 stops hidden SDK retry storms that blow past free-tier RPM/RPD caps
         client = OpenAI(
             base_url=prov["base_url"],
             api_key=prov["api_key"],
@@ -1157,6 +1186,8 @@ def llm_extract_with_fallbacks(
                 ok, msg = validate_payload(parsed)
                 if not ok:
                     print(f"Provider {prov['label']} failed validation ({msg}), trying next...")
+                    if use_vision and ("NO_CHART_VISIBLE" in msg or "Invalid assignment" in msg or "All values are zero" in msg):
+                        no_chart_votes += 1
                     last_err = ValueError(msg)
                     break
 
@@ -1181,6 +1212,11 @@ def llm_extract_with_fallbacks(
                     print(f"Provider {prov['label']} 429 (cooldown {cd}s): {detail}")
                     last_err = exc
                     break
+                if err_code in (500, 502, 503, 504) or err_name == "InternalServerError":
+                    PROVIDER_COOLDOWN_UNTIL[prov["label"]] = time.time() + 60
+                    print(f"Provider {prov['label']} {err_code or err_name} (cooldown 60s): {detail}")
+                    last_err = exc
+                    break
                 if err_code in (401, 402, 403, 404) or err_name in ("AuthenticationError", "NotFoundError"):
                     PROVIDER_COOLDOWN_UNTIL[prov["label"]] = time.time() + 3600
                     print(f"Provider {prov['label']} disabled 1h ({err_name} {err_code}): {detail}")
@@ -1193,6 +1229,9 @@ def llm_extract_with_fallbacks(
                     break
                 print(f"Provider {prov['label']} error ({err_name} {err_code}): {detail}")
                 last_err = exc
+
+        if no_chart_votes >= 2 and best_fallback is None:
+            raise RuntimeError("SCRAPE_INVALID:2+ vision models confirmed no chart/assignment visible")
 
     if best_fallback is not None:
         print(f"Using best schema-valid fallback report from {best_fallback[1]}.")
@@ -1241,16 +1280,55 @@ def push_to_public_repo(report: dict) -> str:
     return f"https://github.com/{PUBLIC_REPO}/blob/{sha}/report.json"
 
 
-def scrape_chart(context, chart_url: str, settle_ms: int = 2500) -> tuple[dict, str, bytes]:
-    chart_page = context.new_page()
-    chart_page.add_init_script(CANVAS_HOOK_JS)
+def _wait_for_chart_ready(chart_page, max_wait_ms: int = 12000) -> bool:
+    deadline = time.time() + (max_wait_ms / 1000.0)
+    while time.time() < deadline:
+        for frame in chart_page.frames:
+            try:
+                ready = frame.evaluate(r"""() => {
+                    const hasSvg = Array.from(document.querySelectorAll("svg")).some(s => {
+                        const r = s.getBoundingClientRect();
+                        return r.width > 80 && r.height > 60;
+                    });
+                    const hasCanvas = Array.from(document.querySelectorAll("canvas")).some(c => {
+                        const r = c.getBoundingClientRect();
+                        return r.width > 80 && r.height > 60;
+                    });
+                    const hasImg = Array.from(document.querySelectorAll("img")).some(i => {
+                        return i.complete && (i.naturalWidth || i.width || 0) >= 120;
+                    });
+                    const txt = document.body ? document.body.innerText : "";
+                    const hasTextCue = /Assignment|\bD0?1\b/i.test(txt);
+                    return hasSvg || hasCanvas || hasImg || hasTextCue;
+                }""")
+                if ready:
+                    return True
+            except Exception:
+                pass
+        chart_page.wait_for_timeout(500)
+    return False
+
+
+def scrape_chart(
+    context,
+    chart_url: str,
+    settle_ms: int = 2500,
+    click_locator=None,
+) -> tuple[dict, str, bytes, dict]:
     network_payloads = []
+    net_meta = []
+    http_status = None
+    chart_page = None
 
     def on_response(resp):
         try:
+            if resp.url == GA6_URL:
+                return
             ctype = resp.headers.get("content-type", "")
-            if any(t in ctype for t in ("json", "csv", "text/plain", "javascript")):
-                if not any(skip in resp.url for skip in ("google", "analytics", "gtag", "fonts", "cdn.jsdelivr", "cdnjs")):
+            if not any(skip in resp.url for skip in ("google", "analytics", "gtag", "fonts", "cdn.jsdelivr", "cdnjs")):
+                if len(net_meta) < 8:
+                    net_meta.append(f"{resp.status}:{ctype.split(';')[0].strip()}")
+                if any(t in ctype for t in ("json", "csv", "text/plain", "javascript")):
                     network_payloads.append({
                         "url_path": resp.url.split("?")[0],
                         "body": resp.text()[:25000],
@@ -1258,26 +1336,81 @@ def scrape_chart(context, chart_url: str, settle_ms: int = 2500) -> tuple[dict, 
         except Exception:
             pass
 
-    chart_page.on("response", on_response)
+    context.on("response", on_response)
 
     try:
-        safe_goto(chart_page, chart_url)
+        # Only click directly if target="_blank" so the main GA6 tab is never navigated away
+        if click_locator is not None:
+            try:
+                target_attr = (click_locator.get_attribute("target", timeout=2000) or "").strip().lower()
+                if target_attr == "_blank":
+                    with context.expect_page(timeout=8000) as popup_info:
+                        click_locator.click(timeout=5000)
+                    chart_page = popup_info.value
+                    chart_page.wait_for_load_state("domcontentloaded", timeout=15000)
+            except Exception:
+                chart_page = None
+
+        if chart_page is None:
+            chart_page = context.new_page()
+            http_status = safe_goto(chart_page, chart_url, referer=GA6_URL)
+
+        _wait_for_chart_ready(chart_page, max_wait_ms=12000)
         chart_page.wait_for_timeout(settle_ms)
         png_bytes = chart_page.screenshot(type="png", full_page=True)
         jpg_bytes = chart_page.screenshot(type="jpeg", quality=80, full_page=True)
         screenshot_b64 = base64.b64encode(jpg_bytes).decode("ascii")
-        # Hover BEFORE probe_chart_js so canvas tooltips painted during hover are captured in window.__ga6CanvasText
         tooltips = hover_sweep_chart(chart_page)
         js_dump = probe_chart_js(chart_page)
+        counts = js_dump.get("counts") or {}
+        login_redirect = "accounts.google.com" in (chart_page.url or "")
+        body_len = len((js_dump.get("bodyText") or "").strip())
+        has_visual = (counts.get("svgs", 0) + counts.get("canvases", 0) + counts.get("imgs", 0) + counts.get("iframes", 0)) > 0
+        has_text_cue = bool(re.search(r"Assignment|\bD0?1\b|\b[0-9a-f]{24}\b", js_dump.get("bodyText") or "", re.I))
+        valid = (not login_redirect) and (http_status is None or http_status < 400) and (has_visual or has_text_cue or body_len >= 120)
+
+        diag = {
+            "valid": valid,
+            "http": http_status,
+            "login_redirect": login_redirect,
+            "body_len": body_len,
+            "counts": counts,
+            "net_meta": net_meta[:5],
+        }
+        print(
+            f"Scrape diagnostic: valid={valid}, http={http_status}, login_redirect={login_redirect}, "
+            f"body_len={body_len}, svgs={counts.get('svgs', 0)}, canvases={counts.get('canvases', 0)}, "
+            f"imgs={counts.get('imgs', 0)}, iframes={counts.get('iframes', 0)}, frames={counts.get('frames', 1)}, "
+            f"net={len(network_payloads)}, net_meta={net_meta[:5]}"
+        )
+        if not valid:
+            preview = re.sub(r"https?://\S+|\S+@\S+", "[REDACTED]", sanitize_log_text(js_dump.get("bodyText", ""), max_len=100))
+            print(f"Invalid page preview: {preview!r}")
+
         bundle = {
             "network": network_payloads,
             "js_dump": js_dump,
             "tooltips": tooltips,
         }
-        return bundle, screenshot_b64, png_bytes
+        return bundle, screenshot_b64, png_bytes, diag
     finally:
-        if not chart_page.is_closed():
+        try:
+            context.remove_listener("response", on_response)
+        except Exception:
+            pass
+        if chart_page is not None and not chart_page.is_closed():
             chart_page.close()
+
+
+def _find_chart_link(page):
+    """Prefer the explicit 'Open your chart' link before falling back to href pattern selectors."""
+    explicit = page.get_by_role("link", name=re.compile(r"Open your chart", re.I))
+    if explicit.count() > 0:
+        return explicit.first
+    fallback = page.locator('a[href*="q-night-chart-server"], a[href*="questionData"]')
+    if fallback.count() > 0:
+        return fallback.first
+    return None
 
 
 def main():
@@ -1298,12 +1431,13 @@ def main():
     tried_providers: set[str] = set()
     emergency_methods_tried: set[str] = set()
     submitted_payloads: set[str] = set()
-    rescrape_done = False
+    rescrape_count = 0
+    prefer_click_open = False
     blackout_alert_sent = False
 
     def reset_window_state():
         nonlocal cached_url, cached_bundle, cached_screenshot_b64, cached_png_bytes
-        nonlocal skip_deterministic, rescrape_done, blackout_alert_sent
+        nonlocal skip_deterministic, rescrape_count, prefer_click_open, blackout_alert_sent
         cached_url = None
         cached_bundle = None
         cached_screenshot_b64 = None
@@ -1312,12 +1446,26 @@ def main():
         tried_providers.clear()
         emergency_methods_tried.clear()
         submitted_payloads.clear()
-        rescrape_done = False
+        rescrape_count = 0
+        prefer_click_open = False
         blackout_alert_sent = False
+
+    def invalidate_scrape(toggle_click: bool = True):
+        nonlocal cached_bundle, cached_screenshot_b64, cached_png_bytes
+        nonlocal skip_deterministic, prefer_click_open
+        cached_bundle = None
+        cached_screenshot_b64 = None
+        cached_png_bytes = None
+        skip_deterministic = False
+        tried_providers.clear()
+        emergency_methods_tried.clear()
+        if toggle_click:
+            prefer_click_open = not prefer_click_open
 
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
         context = browser.new_context(storage_state=state_path)
+        context.add_init_script(CANVAS_HOOK_JS)
         page = context.new_page()
         safe_goto(page, GA6_URL)
 
@@ -1350,14 +1498,17 @@ def main():
                 time.sleep(POLL_SECONDS)
                 continue
 
-            chart_link = page.locator(
-                'a[href*="q-night-chart-server"], a[href*="questionData"]'
-            ).or_(page.get_by_role("link", name=re.compile("Open your chart", re.I)))
+            chart_link = _find_chart_link(page)
+            if chart_link is None:
+                print(f"[{time.strftime('%H:%M:%S')}] Page glitch or loading state (no chart link found). Reloading GA6...")
+                safe_goto(page, GA6_URL)
+                time.sleep(POLL_SECONDS)
+                continue
 
             try:
-                href = chart_link.first.get_attribute("href", timeout=5000)
+                href = chart_link.get_attribute("href", timeout=5000)
             except Exception:
-                print(f"[{time.strftime('%H:%M:%S')}] Page glitch or loading state (no chart link found). Reloading GA6...")
+                print(f"[{time.strftime('%H:%M:%S')}] Chart link detached during reload. Reloading GA6...")
                 safe_goto(page, GA6_URL)
                 time.sleep(POLL_SECONDS)
                 continue
@@ -1379,8 +1530,19 @@ def main():
 
             if cached_bundle is None:
                 try:
-                    settle = 3500 if rescrape_done else 2500
-                    cached_bundle, cached_screenshot_b64, cached_png_bytes = scrape_chart(context, chart_url, settle_ms=settle)
+                    settle = 3500 if rescrape_count > 0 else 2500
+                    bundle, b64, png, diag = scrape_chart(
+                        context,
+                        chart_url,
+                        settle_ms=settle,
+                        click_locator=chart_link if prefer_click_open else None,
+                    )
+                    if not diag["valid"]:
+                        print(f"[{time.strftime('%H:%M:%S')}] Chart page looked empty/errored; NOT caching. Retrying in 12s...")
+                        prefer_click_open = not prefer_click_open
+                        time.sleep(12)
+                        continue
+                    cached_bundle, cached_screenshot_b64, cached_png_bytes = bundle, b64, png
                     print(f"[{time.strftime('%H:%M:%S')}] Chart scraped and cached for this window.")
                 except Exception as exc:
                     print(f"Chart page scrape error ({type(exc).__name__}). Retrying in 10s...")
@@ -1407,22 +1569,16 @@ def main():
                         skip_labels=tried_providers,
                     )
                     if report is None:
-                        # All cloud LLMs were tried; try emergency Zero-API layers before re-scraping
                         report, active_provider = emergency_local_extract(
                             cached_bundle, cached_png_bytes, emergency_methods_tried
                         )
                         if report is not None:
                             used_emergency = True
-                        elif not rescrape_done:
-                            print("All models & survival layers tried without 1/1; running one fresh chart re-scrape...")
-                            cached_bundle = None
-                            cached_screenshot_b64 = None
-                            cached_png_bytes = None
-                            skip_deterministic = False
-                            tried_providers.clear()
-                            emergency_methods_tried.clear()
-                            rescrape_done = True
-                            time.sleep(5)
+                        elif rescrape_count < 3:
+                            rescrape_count += 1
+                            print(f"All models & survival layers tried without 1/1; running fresh re-scrape #{rescrape_count}...")
+                            invalidate_scrape(toggle_click=True)
+                            time.sleep(8)
                             continue
                         else:
                             print(f"[{time.strftime('%H:%M:%S')}] All extractors tried for this window; monitoring for delayed grading or next window...")
@@ -1430,7 +1586,14 @@ def main():
                             continue
             except Exception as exc:
                 msg_str = str(exc)
-                # Cloud LLMs all failed or hit 429 cooldown -> immediately engage Zero-API Survival Mode!
+                if msg_str.startswith("SCRAPE_INVALID:"):
+                    rescrape_count += 1
+                    print(f"[{time.strftime('%H:%M:%S')}] {msg_str} — discarding bad cache and re-scraping (attempt #{rescrape_count})...")
+                    invalidate_scrape(toggle_click=True)
+                    safe_goto(page, GA6_URL)
+                    time.sleep(20)
+                    continue
+
                 em_report, em_method = emergency_local_extract(
                     cached_bundle, cached_png_bytes, emergency_methods_tried
                 )
